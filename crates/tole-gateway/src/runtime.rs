@@ -11,6 +11,7 @@ use crate::auth::{Authorizer, OsPairingCodeSource};
 use crate::channel::UserId;
 use crate::config::{Config, EnvFn};
 use crate::error::ToleError;
+use crate::laya::LayaGuard;
 use crate::notify::{self, NotifyHub, Receiver, ReceiverConfig};
 use crate::sessions::{SessionIndex, SystemClock};
 use crate::telegram::{TelegramAdapter, TelegramConfig};
@@ -126,6 +127,10 @@ pub async fn run_gateway(
         pairing_mode,
         announce,
     );
+    if let Some(guard) = LayaGuard::from_env_lookup(env) {
+        info!("laya prompt guard enabled");
+        app = app.with_laya_guard(guard);
+    }
     let stop = Arc::new(tokio::sync::Notify::new());
     let mut receiver_task = None;
     if let (Some(key), Some(addr)) = (webhook_key, cfg.notify_addr()) {

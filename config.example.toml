@@ -5,7 +5,10 @@
 # does hold a secret it must be chmod 600 too, or the gateway refuses to start.
 # Environment variables win over files, and files win over inline values:
 #   TOLE_SERVE_TOKEN, TOLE_SERVE_BASIC_USER, TOLE_SERVE_BASIC_PASSWORD,
-#   TOLE_GATEWAY_BOT_TOKEN
+#   TOLE_GATEWAY_BOT_TOKEN, TOLE_GATEWAY_WEBHOOK_KEY,
+#   TOLE_GATEWAY_LAYA_URL, TOLE_GATEWAY_LAYA_TOKEN,
+#   TOLE_GATEWAY_LAYA_TIMEOUT_MS, TOLE_GATEWAY_LAYA_INJECT_FLAG,
+#   TOLE_GATEWAY_LAYA_INJECT_REJECT
 
 # Where the gateway keeps its own state (the chat-to-session index).
 # Default: $XDG_STATE_HOME/tole-gateway, else ~/.local/state/tole-gateway.
@@ -68,3 +71,13 @@ max_body_bytes = 65536
 # While on, a resumed turn is still polled this often (seconds) in case an event
 # was lost. List turn_finished in tole's events, or every answer waits for this.
 fallback_poll_secs = 15
+
+# [laya_guard]
+# Optional Laya prompt pre-classification guard (config-gated, fail-open).
+# Configured exclusively via environment variables above; leave TOLE_GATEWAY_LAYA_URL
+# unset to keep the guard OFF (zero network calls, byte-identical forwarding).
+# url = "https://laya.codecora.dev"   # TOLE_GATEWAY_LAYA_URL (presence enables guard)
+# token = "..."                        # TOLE_GATEWAY_LAYA_TOKEN (optional Bearer token)
+# timeout_ms = 3000                    # TOLE_GATEWAY_LAYA_TIMEOUT_MS
+# inject_flag = 0.7                    # TOLE_GATEWAY_LAYA_INJECT_FLAG (noul >= flag)
+# inject_reject = 0.9                  # TOLE_GATEWAY_LAYA_INJECT_REJECT (noul >= reject)

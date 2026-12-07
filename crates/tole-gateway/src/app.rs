@@ -32,6 +32,7 @@ use crate::auth::{Authorizer, PairOutcome, PairingCode, PairingCodeSource};
 use crate::channel::{ChatId, ChatPort, ChatSource, Inbound, MessageRef, UserId};
 use crate::config::Config;
 use crate::error::{ChatError, ToleError};
+use crate::laya::{prompt_prefix_sha256, GuardVerdict, LayaGuard};
 use crate::notify::{NotifyHub, TurnCode, TurnFinished, TurnStatus};
 use crate::sessions::{can_force_new, plan, Clock, NewReason, Plan, SessionIndex};
 use crate::tole_client::ToleApi;
@@ -144,6 +145,10 @@ enum Fail {
     Tole(ToleError),
     /// The session index could not be saved.
     State,
+    /// Blocked by the optional Laya prompt pre-classification guard.
+    GuardRejected {
+        injection: f64,
+    },
 }
 
 impl From<ToleError> for Fail {
@@ -163,6 +168,8 @@ pub struct App<T, C, K: Clock, S: PairingCodeSource> {
     announce: Announce,
     /// Present when the webhook receiver is on.
     notify: Option<Arc<NotifyHub>>,
+    /// Present when the optional Laya prompt guard is configured.
+    laya: Option<LayaGuard>,
 }
 
 enum Command {
@@ -352,6 +359,7 @@ where
             }),
             announce,
             notify: None,
+            laya: None,
         }
     }
 
@@ -360,6 +368,13 @@ where
     #[must_use]
     pub fn with_notifications(mut self, hub: Arc<NotifyHub>) -> Self {
         self.notify = Some(hub);
+        self
+    }
+
+    /// Attach the optional Laya prompt pre-classification guard.
+    #[must_use]
+    pub fn with_laya_guard(mut self, guard: LayaGuard) -> Self {
+        self.laya = Some(guard);
         self
     }
 
@@ -387,6 +402,13 @@ where
                      directory.",
                 )
                 .await;
+            }
+            Fail::GuardRejected { injection } => {
+                let msg = format!(
+                    "This message was blocked by the prompt guard (confidence {injection:.2}). \
+                     If you believe this is a mistake, rephrase and try again."
+                );
+                self.say(chat, &msg).await;
             }
         }
     }
@@ -717,6 +739,32 @@ where
         session_id: &str,
         text: &str,
     ) -> Result<(String, PromptOutcome), Fail> {
+        if let Some(guard) = &self.laya {
+            match guard.classify(text).await {
+                Ok(GuardVerdict::Allow) => {}
+                Ok(GuardVerdict::Flag { injection, route }) => {
+                    let safe_route: String = route
+                        .chars()
+                        .take(64)
+                        .map(|c| if c.is_control() { '?' } else { c })
+                        .collect();
+                    let prompt_sha256 = prompt_prefix_sha256(text);
+                    warn!(
+                        "laya guard flag: injection={injection:.2} route={safe_route} prompt_sha256={prompt_sha256}"
+                    );
+                }
+                Ok(GuardVerdict::Reject { injection }) => {
+                    let prompt_sha256 = prompt_prefix_sha256(text);
+                    warn!(
+                        "laya guard reject: injection={injection:.2} prompt_sha256={prompt_sha256}"
+                    );
+                    return Err(Fail::GuardRejected { injection });
+                }
+                Err(e) => {
+                    warn!("laya guard error (failing open): {e}");
+                }
+            }
+        }
         match self.tole.prompt(session_id, text).await {
             Err(e) if is_unknown_session(&e) => {
                 let sid = match self
