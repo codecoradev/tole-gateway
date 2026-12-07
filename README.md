@@ -97,6 +97,35 @@ Telegram  <--long polling-->  tole-gateway  <--HTTP, loopback-->  tole serve
   not run the gateway on a different host without a TLS-terminating proxy.
 - Run one gateway process per state directory (the session index has no lock).
 
+## Optional Laya prompt guard
+
+The gateway can optionally pre-classify inbound prompts with a Laya `/v1/decide`
+endpoint before forwarding them to `tole serve`. The guard is **OFF by default**:
+unless `TOLE_GATEWAY_LAYA_URL` is set and non-empty, zero network calls are made
+and forwarding is byte-identical.
+
+| Environment variable | Default | Meaning |
+| --- | --- | --- |
+| `TOLE_GATEWAY_LAYA_URL` | unset (OFF) | Laya base URL (e.g. `https://laya.codecora.dev`); presence enables the guard |
+| `TOLE_GATEWAY_LAYA_TOKEN` | unset | Optional Bearer token sent in `Authorization: Bearer <token>` |
+| `TOLE_GATEWAY_LAYA_TIMEOUT_MS` | `3000` | Per-call HTTP timeout in milliseconds |
+| `TOLE_GATEWAY_LAYA_INJECT_FLAG` | `0.7` | Injection noul score at or above which the prompt is flagged |
+| `TOLE_GATEWAY_LAYA_INJECT_REJECT` | `0.9` | Injection noul score at or above which the prompt is rejected |
+
+Verdicts (the first 4000 characters of the prompt are sent to Laya; allowed and
+flagged prompts still forward the full original text):
+
+- **Allow** (`injection < flag`): forwarded normally.
+- **Flag** (`flag <= injection < reject`): forwarded normally with a `WARN` log
+  carrying the injection score, route label, and SHA-256 of the first 64 characters
+  of the prompt (never the raw prompt).
+- **Reject** (`injection >= reject`): blocked before `tole serve` is called,
+  answered in chat with a notice including the confidence score, and logged at
+  `WARN` with the SHA-256 prefix hash.
+
+**Fail-open:** timeouts, non-200 responses, and malformed payloads log one `WARN`
+and forward the prompt as usual so the guard never takes the gateway down.
+
 ## Build
 
 ```bash

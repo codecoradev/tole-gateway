@@ -16,6 +16,7 @@
 //! | [`sessions`] | Chat-to-session index and the rollover rule. |
 //! | [`approvals`] | Approval rows to buttons; answers to decisions. |
 //! | [`notify`] | Receiver for tole's signed outbound webhooks (off by default). |
+//! | [`laya`] | Optional Laya prompt pre-classification guard (off by default). |
 //! | [`app`] | The dispatcher that wires everything together. |
 //! | [`runtime`] | Startup: load config, build clients, run the app. |
 
@@ -27,6 +28,7 @@ pub mod auth;
 pub mod channel;
 pub mod config;
 pub mod error;
+pub mod laya;
 pub mod notify;
 pub mod runtime;
 pub mod secret;
