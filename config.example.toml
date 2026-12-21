@@ -5,10 +5,14 @@
 # does hold a secret it must be chmod 600 too, or the gateway refuses to start.
 # Environment variables win over files, and files win over inline values:
 #   TOLE_SERVE_TOKEN, TOLE_SERVE_BASIC_USER, TOLE_SERVE_BASIC_PASSWORD,
-#   TOLE_GATEWAY_BOT_TOKEN, TOLE_GATEWAY_WEBHOOK_KEY,
+#   TOLE_GATEWAY_BOT_TOKEN, TOLE_GATEWAY_DISCORD_TOKEN, TOLE_GATEWAY_WEBHOOK_KEY,
 #   TOLE_GATEWAY_LAYA_URL, TOLE_GATEWAY_LAYA_TOKEN,
 #   TOLE_GATEWAY_LAYA_TIMEOUT_MS, TOLE_GATEWAY_LAYA_INJECT_FLAG,
 #   TOLE_GATEWAY_LAYA_INJECT_REJECT
+
+# Which chat platform to serve: "telegram" (the default) or "discord".
+# One channel runs at a time.
+# channel = "telegram"
 
 # Where the gateway keeps its own state (the chat-to-session index).
 # Default: $XDG_STATE_HOME/tole-gateway, else ~/.local/state/tole-gateway.
@@ -45,8 +49,19 @@ api_base = "https://api.telegram.org"
 # Long-poll timeout in seconds (1 to 50).
 poll_timeout_secs = 30
 
+[discord]
+# Used when channel = "discord" (issue #32, slice 1: the text flow — DM
+# messages, replies, typing; approvals arrive with slice 2).
+# Bot token (prefer TOLE_GATEWAY_DISCORD_TOKEN or bot_token_file).
+# bot_token = "MTIz..."
+# File holding the bot token; must be chmod 600.
+# bot_token_file = "/etc/tole-gateway/discord.token"
+# REST API base URL; change only for tests (http:// only on loopback).
+api_base = "https://discord.com/api/v10"
+
 [auth]
-# Telegram user ids allowed to use the bot (positive integers).
+# Chat user ids allowed to use the bot (positive integers: Telegram user ids
+# on the Telegram channel, Discord user ids on the Discord channel).
 # An empty list is valid: the bot starts in pairing mode.
 allowed_user_ids = []
 # How long a pairing code stays valid, in seconds (at least 30).

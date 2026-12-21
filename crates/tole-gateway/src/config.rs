@@ -25,6 +25,9 @@ fn default_prompt_timeout_secs() -> u64 {
 fn default_telegram_api_base() -> String {
     "https://api.telegram.org".to_string()
 }
+fn default_discord_api_base() -> String {
+    "https://discord.com/api/v10".to_string()
+}
 fn default_poll_timeout_secs() -> u64 {
     30
 }
@@ -62,8 +65,10 @@ pub const ENV_TOLE_BASIC_USER: &str = "TOLE_SERVE_BASIC_USER";
 pub const ENV_TOLE_BASIC_PASSWORD: &str = "TOLE_SERVE_BASIC_PASSWORD"; // cora-ignore: sec-hardcoded-secret
 /// Name of the env var holding the webhook signing key (a name, not a secret).
 pub const ENV_WEBHOOK_KEY: &str = "TOLE_GATEWAY_WEBHOOK_KEY"; // cora-ignore: sec-hardcoded-secret
-/// Name of the env var holding the Telegram bot token (a name, not a secret).
+/// Env var holding the Telegram bot token (a name, not a secret).
 pub const ENV_BOT_TOKEN: &str = "TOLE_GATEWAY_BOT_TOKEN"; // cora-ignore: sec-hardcoded-secret
+/// Env var holding the Discord bot token (a name, not a secret).
+pub const ENV_DISCORD_TOKEN: &str = "TOLE_GATEWAY_DISCORD_TOKEN"; // cora-ignore: sec-hardcoded-secret
 
 /// Errors from loading, resolving or validating the configuration. No
 /// message contains a secret value or the text of the file.
@@ -131,12 +136,19 @@ fn format_problems(problems: &[String]) -> String {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Which chat platform the gateway serves: `telegram` (the default) or
+    /// `discord`. One channel runs at a time.
+    #[serde(default)]
+    pub channel: ChannelKind,
     /// How to reach `tole serve`.
     #[serde(default)]
     pub tole: ToleSection,
-    /// The Telegram bot.
+    /// The Telegram bot (used when `channel` is `telegram`).
     #[serde(default)]
     pub telegram: TelegramSection,
+    /// The Discord bot (used when `channel` is `discord`).
+    #[serde(default)]
+    pub discord: DiscordSection,
     /// Who may talk to the bot.
     #[serde(default)]
     pub auth: AuthSection,
@@ -149,6 +161,58 @@ pub struct Config {
     /// Where the gateway keeps its own state (the chat-to-session index).
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
+}
+
+/// The chat platform the gateway serves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ChannelKind {
+    /// Telegram, the first channel (default).
+    #[default]
+    Telegram,
+    /// Discord, the second channel (issue #32, slice 1: the text flow).
+    Discord,
+}
+
+impl<'de> serde::Deserialize<'de> for ChannelKind {
+    fn deserialize<D>(d: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(d)?;
+        match s.as_str() {
+            "telegram" => Ok(ChannelKind::Telegram),
+            "discord" => Ok(ChannelKind::Discord),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["telegram", "discord"],
+            )),
+        }
+    }
+}
+
+/// The `[discord]` table (used when `channel` is `discord`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordSection {
+    /// The bot token. Prefer the environment variable or `bot_token_file`.
+    #[serde(default)]
+    pub bot_token: Option<Secret>,
+    /// Read the bot token from this file.
+    #[serde(default)]
+    pub bot_token_file: Option<PathBuf>,
+    /// REST API base URL; override only for tests.
+    #[serde(default = "default_discord_api_base")]
+    pub api_base: String,
+}
+
+impl Default for DiscordSection {
+    fn default() -> Self {
+        Self {
+            bot_token: None,
+            bot_token_file: None,
+            api_base: default_discord_api_base(),
+        }
+    }
 }
 
 /// How the gateway authenticates to `tole serve`.
@@ -390,6 +454,7 @@ impl Config {
         self.tole.token.is_some()
             || self.tole.basic_password.is_some()
             || self.telegram.bot_token.is_some()
+            || self.discord.bot_token.is_some()
     }
 
     /// Resolve how to authenticate to `tole serve`. Exactly one scheme
@@ -464,6 +529,24 @@ impl Config {
         )))
     }
 
+    /// Resolve the Discord bot token: environment, then
+    /// `discord.bot_token_file`, then `discord.bot_token`.
+    pub fn discord_token(&self, env: EnvFn<'_>) -> Result<Secret, ConfigError> {
+        let d = &self.discord;
+        if let Some(v) = env_value(env, ENV_DISCORD_TOKEN) {
+            return nonblank(Secret::new(v), &format!("env {ENV_DISCORD_TOKEN}"));
+        }
+        if let Some(p) = &d.bot_token_file {
+            return read_secret_file(p, "discord.bot_token_file");
+        }
+        if let Some(s) = &d.bot_token {
+            return nonblank(s.clone(), "discord.bot_token");
+        }
+        Err(ConfigError::Missing(format!(
+            "no Discord bot token: set {ENV_DISCORD_TOKEN}, discord.bot_token_file or discord.bot_token"
+        )))
+    }
+
     /// Check every value and report all problems at once. An empty allowlist
     /// is valid (pairing mode).
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -488,11 +571,16 @@ impl Config {
         if !(1..=50).contains(&self.telegram.poll_timeout_secs) {
             p.push("telegram.poll_timeout_secs must be between 1 and 50".into());
         }
+        if self.channel == ChannelKind::Discord {
+            if let Some(m) = url_problem("discord.api_base", &self.discord.api_base) {
+                p.push(m);
+            }
+        }
         if self.auth.pairing_ttl_secs < 30 {
             p.push("auth.pairing_ttl_secs must be at least 30".into());
         }
         if self.auth.allowed_user_ids.iter().any(|id| *id <= 0) {
-            p.push("auth.allowed_user_ids must contain only positive Telegram user ids".into());
+            p.push("auth.allowed_user_ids must contain only positive chat user ids".into());
         }
         if self.sessions.rollover_hours < 1 {
             p.push("sessions.rollover_hours must be at least 1".into());

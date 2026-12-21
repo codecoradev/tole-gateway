@@ -8,11 +8,13 @@ use tracing::{info, warn};
 
 use crate::app::{Announce, App, AppSettings};
 use crate::auth::{Authorizer, OsPairingCodeSource};
-use crate::channel::UserId;
-use crate::config::{Config, EnvFn};
+use crate::channel::{ChatPort, ChatSource, UserId};
+use crate::config::{ChannelKind, Config, EnvFn};
+use crate::discord::{DiscordAdapter, DiscordConfig};
 use crate::error::ToleError;
 use crate::laya::LayaGuard;
 use crate::notify::{self, NotifyHub, Receiver, ReceiverConfig};
+use crate::secret::Secret;
 use crate::sessions::{SessionIndex, SystemClock};
 use crate::telegram::{TelegramAdapter, TelegramConfig};
 use crate::tole_client::{HttpToleClient, ToleApi, ToleClientConfig};
@@ -35,7 +37,6 @@ pub async fn run_gateway(
     let cfg = Config::load(config_path).map_err(|e| e.to_string())?;
     cfg.validate().map_err(|e| e.to_string())?;
     let tole_auth = cfg.tole_auth(env).map_err(|e| e.to_string())?;
-    let bot_token = cfg.bot_token(env).map_err(|e| e.to_string())?;
     let state_dir = cfg.state_dir(env).map_err(|e| e.to_string())?;
     // Off by default: nothing is read or bound unless `[notify] enabled`.
     let webhook_key = if cfg.notify.enabled {
@@ -65,22 +66,81 @@ pub async fn run_gateway(
         return Err("tole rejected the configured credentials".to_owned());
     }
 
-    let adapter = TelegramAdapter::new(TelegramConfig {
-        api_base: cfg.telegram.api_base.clone(),
-        bot_token,
-        poll_timeout: Duration::from_secs(cfg.telegram.poll_timeout_secs),
-    })
-    .map_err(|e| e.to_string())?;
-
     if check_only {
+        // Validate the configured channel's credential resolution; the
+        // adapter itself (and any platform login) is not built for --check.
+        match cfg.channel {
+            ChannelKind::Telegram => {
+                cfg.bot_token(env).map_err(|e| e.to_string())?;
+            }
+            ChannelKind::Discord => {
+                cfg.discord_token(env).map_err(|e| e.to_string())?;
+            }
+        }
         return Ok(CheckReport { tole_reachable });
     }
 
-    if let Err(e) = adapter.register_commands().await {
-        warn!("could not register the bot commands: {e}");
+    match cfg.channel {
+        ChannelKind::Telegram => {
+            let bot_token = cfg.bot_token(env).map_err(|e| e.to_string())?;
+            let adapter = TelegramAdapter::new(TelegramConfig {
+                api_base: cfg.telegram.api_base.clone(),
+                bot_token,
+                poll_timeout: Duration::from_secs(cfg.telegram.poll_timeout_secs),
+            })
+            .map_err(|e| e.to_string())?;
+            if let Err(e) = adapter.register_commands().await {
+                warn!("could not register the bot commands: {e}");
+            }
+            boot(
+                adapter,
+                &cfg,
+                tole,
+                &state_dir,
+                webhook_key,
+                env,
+                tole_reachable,
+            )
+            .await
+        }
+        ChannelKind::Discord => {
+            let bot_token = cfg.discord_token(env).map_err(|e| e.to_string())?;
+            let adapter = DiscordAdapter::new(DiscordConfig {
+                api_base: cfg.discord.api_base.clone(),
+                bot_token,
+                gateway_url: None,
+            })
+            .map_err(|e| e.to_string())?;
+            boot(
+                adapter,
+                &cfg,
+                tole,
+                &state_dir,
+                webhook_key,
+                env,
+                tole_reachable,
+            )
+            .await
+        }
     }
+}
 
-    std::fs::create_dir_all(&state_dir).map_err(|e| {
+/// The shared startup tail: state, auth, the app, the webhook receiver and
+/// the run loop. Generic over the channel adapter (the seam is
+/// platform-neutral; one channel runs at a time).
+async fn boot<A>(
+    adapter: A,
+    cfg: &Config,
+    tole: HttpToleClient,
+    state_dir: &Path,
+    webhook_key: Option<Secret>,
+    env: EnvFn<'_>,
+    tole_reachable: bool,
+) -> Result<CheckReport, String>
+where
+    A: ChatPort + ChatSource + Clone + Send + Sync + 'static,
+{
+    std::fs::create_dir_all(state_dir).map_err(|e| {
         format!(
             "cannot create the state directory {}: {e}",
             state_dir.display()
@@ -89,11 +149,11 @@ pub async fn run_gateway(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700));
     }
     let index = SessionIndex::open(state_dir.join("sessions.json")).map_err(|e| e.to_string())?;
 
-    let settings = AppSettings::from_config(&cfg);
+    let settings = AppSettings::from_config(cfg);
     let pairing_mode = cfg.auth.allowed_user_ids.is_empty();
     let auth = Authorizer::new(
         cfg.auth.allowed_user_ids.iter().copied().map(UserId),
