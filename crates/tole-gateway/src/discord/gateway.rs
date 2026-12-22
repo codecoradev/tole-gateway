@@ -34,11 +34,16 @@ enum Outcome {
 
 /// Run the session loop forever: connect, dispatch, reconnect. Called from
 /// `tokio::spawn`; the loop only returns when the runtime is shutting down.
-pub(crate) async fn run_session(token: Secret, gateway_url: String, queue: mpsc::Sender<Inbound>) {
+pub(crate) async fn run_session(
+    token: Secret,
+    gateway_url: String,
+    queue: mpsc::Sender<Inbound>,
+    api: Api,
+) {
     let mut session: Option<(String, u64)> = None;
     let mut backoff = Duration::from_secs(1);
     loop {
-        match run_once(&token, &gateway_url, &queue, &mut session).await {
+        match run_once(&token, &gateway_url, &queue, &mut session, &api).await {
             Ok(Outcome::Stopped) => return,
             Err(e) => warn!("discord gateway session ended: {e}; reconnecting"),
         }
@@ -54,6 +59,7 @@ async fn run_once(
     gateway_url: &str,
     queue: &mpsc::Sender<Inbound>,
     session: &mut Option<(String, u64)>,
+    api: &Api,
 ) -> Result<Outcome, String> {
     let (ws, _resp) = tokio_tungstenite::connect_async(gateway_url)
         .await
@@ -156,6 +162,26 @@ async fn run_once(
                                 info!("discord gateway session live");
                             }
                             model::Event::Message(inbound) => {
+                                // A full queue only drops during a shutdown;
+                                // the app polls faster than events arrive.
+                                if queue.send(inbound).await.is_err() {
+                                    return Ok(Outcome::Stopped);
+                                }
+                            }
+                            model::Event::Interaction {
+                                inbound,
+                                interaction_id,
+                                token,
+                                ..
+                            } => {
+                                // Discord has no callback-query answer on the
+                                // gateway socket (opcode 6 there means
+                                // RESUME): the type-6 ack goes over REST,
+                                // immediately, before the event is queued,
+                                // so the button never shows a stuck spinner.
+                                if let Err(e) = api.interaction_callback(&interaction_id, &token).await {
+                                    debug!("discord interaction ack failed: {e}");
+                                }
                                 // A full queue only drops during a shutdown;
                                 // the app polls faster than events arrive.
                                 if queue.send(inbound).await.is_err() {
