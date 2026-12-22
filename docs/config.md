@@ -12,7 +12,9 @@ of these is available, it is an error.
 
 `[tole]`: `url` (default `http://127.0.0.1:7801`, must be http or https with a host, no user name or password; plain http only to loopback),
 `token`, `token_file`, `basic_user`, `basic_password`, `profile` (optional,
-`[a-z0-9_-]{1,64}`), `cwd` (optional), `request_timeout_secs` (default 30, > 0),
+`[a-z0-9_-]{1,64}`), `default_profile` (optional, same rule; the fallback
+profile a session opens under when `profile` is unset; unset means tole's own
+default profile), `cwd` (optional), `request_timeout_secs` (default 30, > 0),
 `prompt_timeout_secs` (default 1800, > 0).
 
 `[telegram]`: `bot_token`, `bot_token_file`, `api_base` (default

@@ -20,10 +20,19 @@ use crate::telegram::{TelegramAdapter, TelegramConfig};
 use crate::tole_client::{HttpToleClient, ToleApi, ToleClientConfig};
 
 /// What `--check` found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckReport {
     /// Whether `tole serve` answered `GET /health`.
     pub tole_reachable: bool,
+    /// The profile a chat session opens under, or `None` for tole's default.
+    pub effective_profile: Option<String>,
+}
+
+impl CheckReport {
+    /// The effective default profile as the doctor names it.
+    pub fn effective_profile_name(&self) -> &str {
+        self.effective_profile.as_deref().unwrap_or("tole-default")
+    }
 }
 
 /// Load and validate the configuration, resolve every credential, and probe
@@ -77,7 +86,10 @@ pub async fn run_gateway(
                 cfg.discord_token(env).map_err(|e| e.to_string())?;
             }
         }
-        return Ok(CheckReport { tole_reachable });
+        return Ok(CheckReport {
+            tole_reachable,
+            effective_profile: cfg.session_profile().map(str::to_owned),
+        });
     }
 
     match cfg.channel {
@@ -173,7 +185,11 @@ where
 
     info!(
         "gateway starting (profile: {}, rollover: {} h, allowlisted users: {})",
-        cfg.tole.profile.as_deref().unwrap_or("none"),
+        settings
+            .profile
+            .as_deref()
+            .or(settings.default_profile.as_deref())
+            .unwrap_or("tole-default"),
         cfg.sessions.rollover_hours,
         cfg.auth.allowed_user_ids.len()
     );
@@ -224,7 +240,10 @@ where
     if let Some(t) = receiver_task {
         let _ = t.await;
     }
-    Ok(CheckReport { tole_reachable })
+    Ok(CheckReport {
+        tole_reachable,
+        effective_profile: cfg.session_profile().map(str::to_owned),
+    })
 }
 
 /// Completes on Ctrl-C or, on unix, SIGTERM.
@@ -246,5 +265,24 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_report_names_the_effective_default_profile() {
+        let explicit = CheckReport {
+            tole_reachable: true,
+            effective_profile: Some("someone".into()),
+        };
+        assert_eq!(explicit.effective_profile_name(), "someone");
+        let own = CheckReport {
+            tole_reachable: false,
+            effective_profile: None,
+        };
+        assert_eq!(own.effective_profile_name(), "tole-default");
     }
 }

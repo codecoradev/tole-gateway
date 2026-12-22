@@ -45,6 +45,11 @@ logic. Sessions, tools, approvals, budgets and storage stay in tole.
 ### Sessions
 
 - One chat = one tole session, with one profile per chat.
+- Session profile (the fallback chain, #37): a chat binding (none exists yet)
+  → `tole.profile` → `tole.default_profile` → tole's own default profile.
+- Every session open or resume logs one transparency line at INFO:
+  `route: chat=X session=Y state=new|resumed reason=first|idle|rollover|fallback
+  fallback=true|false profile=<name|tole-default>`.
 - A new session starts after **4 hours without a message from the owner**, or
   on `/new`.
   - Only the owner's messages count toward the idle time.

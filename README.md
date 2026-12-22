@@ -85,6 +85,19 @@ Telegram  <--long polling-->  tole-gateway  <--HTTP, loopback-->  tole serve
 | `/status` | Show whether the session is working or idle. |
 | `/help` | List the commands. |
 
+## Fallback + transparency
+
+A message that names no one reaches the default (fallback) session, its reply
+lands in the chat it came from, and the gateway's log names the profile the
+message was routed to.
+
+- The session profile resolves in this order: `tole.profile`, then
+  `tole.default_profile`, then tole's own default profile.
+- Every session open or resume writes exactly one INFO log line:
+  `route: chat=<id> session=<id> state=new|resumed reason=first|idle|rollover|fallback fallback=<true|false> profile=<name|tole-default>`
+  (`fallback` is true when `tole.profile` is unset).
+- `tole-gateway --check` prints the effective default profile.
+
 ## Security model
 
 - Allowlist or pairing only; messages from anyone else are dropped silently.

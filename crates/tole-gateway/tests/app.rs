@@ -307,6 +307,77 @@ async fn after_a_restart_with_the_log_gone_a_new_session_starts() {
 }
 
 #[tokio::test]
+async fn every_routing_decision_logs_one_route_line() {
+    use std::sync::Mutex as StdMutex;
+    use tracing_subscriber::layer::SubscriberExt;
+    let lines: Arc<StdMutex<Vec<String>>> = Arc::default();
+    let sink = Arc::clone(&lines);
+    let layer = tracing_subscriber::fmt::layer()
+        .without_time()
+        .with_level(false)
+        .with_target(false)
+        .with_ansi(false)
+        .with_writer(move || Capture(sink.clone()));
+    let r = rig_with(&[OWNER], |s| s.default_profile = Some("someone".into())).await;
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+    r.app.handle(msg(OWNER, OWNER, "one")).await;
+    r.app.handle(msg(OWNER, OWNER, "two")).await;
+    let got = lines.lock().unwrap().clone();
+    let routes: Vec<_> = got.iter().filter(|l| l.starts_with("route: ")).collect();
+    assert_eq!(routes.len(), 2, "{got:?}");
+    assert!(routes[0].contains("state=new reason=first"), "{routes:?}");
+    assert!(
+        routes[1].contains("state=resumed reason=first"),
+        "{routes:?}"
+    );
+    for l in routes {
+        assert!(
+            l.contains("fallback=true profile=someone") && l.contains("session=srv-1"),
+            "{l:?}"
+        );
+    }
+    assert!(!got.iter().any(|l| l.contains("new session")), "{got:?}");
+}
+
+#[tokio::test]
+async fn an_explicit_profile_wins_over_the_default_profile() {
+    let r = rig_with(&[OWNER], |s| {
+        s.profile = Some("main".into());
+        s.default_profile = Some("someone".into());
+    })
+    .await;
+    r.app.handle(msg(OWNER, OWNER, "hi")).await;
+    let posts = r.tole.requests_to("/sessions");
+    assert_eq!(posts[0].body["profile"], "main");
+}
+
+#[tokio::test]
+async fn the_default_profile_is_sent_when_no_profile_is_set() {
+    let r = rig_with(&[OWNER], |s| s.default_profile = Some("someone".into())).await;
+    r.app.handle(msg(OWNER, OWNER, "hi")).await;
+    assert_eq!(
+        r.tole.requests_to("/sessions")[0].body["profile"],
+        "someone"
+    );
+}
+
+/// Collects formatted log lines in memory.
+struct Capture(Arc<Mutex<Vec<String>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let s = String::from_utf8_lossy(buf).trim_end().to_owned();
+        if !s.is_empty() {
+            self.0.lock().unwrap().push(s);
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
 async fn the_session_rolls_over_after_four_idle_hours_only() {
     let r = rig(&[OWNER]).await;
     r.app.handle(msg(OWNER, OWNER, "one")).await;

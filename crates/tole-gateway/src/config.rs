@@ -251,6 +251,10 @@ pub struct ToleSection {
     /// The tole profile every chat session opens under.
     #[serde(default)]
     pub profile: Option<String>,
+    /// The profile a chat session falls back to when neither a chat binding
+    /// (none exists yet) nor `profile` names one. Unset: tole's own default.
+    #[serde(default)]
+    pub default_profile: Option<String>,
     /// Working directory for new sessions; the serve workspace when unset.
     #[serde(default)]
     pub cwd: Option<String>,
@@ -271,6 +275,7 @@ impl Default for ToleSection {
             basic_user: None,
             basic_password: None,
             profile: None,
+            default_profile: None,
             cwd: None,
             request_timeout_secs: default_request_timeout_secs(),
             prompt_timeout_secs: default_prompt_timeout_secs(),
@@ -543,6 +548,16 @@ impl Config {
         )
     }
 
+    /// The profile a chat session opens under: a chat binding (none exists
+    /// yet) would come first, then `tole.profile`, then `tole.default_profile`;
+    /// `None` is tole's own default profile.
+    pub fn session_profile(&self) -> Option<&str> {
+        self.tole
+            .profile
+            .as_deref()
+            .or(self.tole.default_profile.as_deref())
+    }
+
     /// Check every value and report all problems at once. An empty allowlist
     /// is valid (pairing mode).
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -559,6 +574,11 @@ impl Config {
         if let Some(name) = &self.tole.profile {
             if !valid_profile_name(name) {
                 p.push("tole.profile must match [a-z0-9_-]{1,64}".into());
+            }
+        }
+        if let Some(name) = &self.tole.default_profile {
+            if !valid_profile_name(name) {
+                p.push("tole.default_profile must match [a-z0-9_-]{1,64}".into());
             }
         }
         if let Some(m) = url_problem("telegram.api_base", &self.telegram.api_base) {
@@ -1093,6 +1113,34 @@ mod tests {
         assert_eq!(p.len(), 9, "{p:?}");
         let text = ConfigError::Invalid(p).to_string();
         assert!(text.contains("tole.url") && text.contains("rollover_hours"));
+    }
+
+    #[test]
+    fn default_profile_name_rule() {
+        assert_eq!(cfg("").tole.default_profile, None);
+        assert_eq!(
+            cfg("[tole]\ndefault_profile = \"someone\"\n")
+                .tole
+                .default_profile
+                .as_deref(),
+            Some("someone")
+        );
+        let p = problems("[tole]\ndefault_profile = \"Bad Name\"\n");
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("tole.default_profile"), "{p:?}");
+    }
+
+    #[test]
+    fn session_profile_precedence() {
+        assert_eq!(cfg("").session_profile(), None);
+        assert_eq!(
+            cfg("[tole]\ndefault_profile = \"someone\"\n").session_profile(),
+            Some("someone")
+        );
+        assert_eq!(
+            cfg("[tole]\nprofile = \"main\"\ndefault_profile = \"someone\"\n").session_profile(),
+            Some("main")
+        );
     }
 
     #[test]

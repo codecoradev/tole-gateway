@@ -54,6 +54,8 @@ An approval you do not answer is denied.";
 pub struct AppSettings {
     /// The tole profile every chat session opens under.
     pub profile: Option<String>,
+    /// The fallback profile when `profile` is unset.
+    pub default_profile: Option<String>,
     /// Working directory for new sessions.
     pub cwd: Option<String>,
     /// A new session starts after this long without an owner message.
@@ -77,6 +79,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             profile: None,
+            default_profile: None,
             cwd: None,
             rollover: Duration::from_secs(4 * 3600),
             poll_interval: Duration::from_secs(1),
@@ -94,12 +97,77 @@ impl AppSettings {
     pub fn from_config(cfg: &Config) -> Self {
         Self {
             profile: cfg.tole.profile.clone(),
+            default_profile: cfg.tole.default_profile.clone(),
             cwd: cfg.tole.cwd.clone(),
             rollover: Duration::from_secs(cfg.sessions.rollover_hours.saturating_mul(3600)),
             pairing_ttl: Duration::from_secs(cfg.auth.pairing_ttl_secs),
             ..Self::default()
         }
     }
+
+    /// The profile a chat session opens under, in precedence order: a chat
+    /// binding (none exists yet), `profile`, `default_profile`, then tole's
+    /// own default (`None`).
+    pub fn resolve_profile(&self) -> Option<&str> {
+        self.profile.as_deref().or(self.default_profile.as_deref())
+    }
+}
+
+/// `state=` of the route line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteState {
+    New,
+    Resumed,
+}
+
+impl RouteState {
+    fn as_str(self) -> &'static str {
+        match self {
+            RouteState::New => "new",
+            RouteState::Resumed => "resumed",
+        }
+    }
+}
+
+/// `reason=` of the route line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteReason {
+    First,
+    Idle,
+    Rollover,
+    Fallback,
+}
+
+impl RouteReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            RouteReason::First => "first",
+            RouteReason::Idle => "idle",
+            RouteReason::Rollover => "rollover",
+            RouteReason::Fallback => "fallback",
+        }
+    }
+}
+
+/// The transparency line for one session-routing decision. Pure; the app
+/// logs it at INFO.
+fn route_line(
+    chat: ChatId,
+    id: &str,
+    state: RouteState,
+    reason: RouteReason,
+    fallback: bool,
+    profile: Option<&str>,
+) -> String {
+    format!(
+        "route: chat={} session={} state={} reason={} fallback={} profile={}",
+        chat.0,
+        id,
+        state.as_str(),
+        reason.as_str(),
+        fallback,
+        profile.unwrap_or("tole-default")
+    )
 }
 
 /// Where the one-time pairing code is shown to the operator (the console).
@@ -678,6 +746,24 @@ where
         }
     }
 
+    /// The profile a chat session opens under, in precedence order: a chat
+    /// binding (none exists yet), `tole.profile`, `tole.default_profile`,
+    /// then tole's own default (`None`).
+    /// The one transparency line per session-routing decision (INFO).
+    fn route(&self, chat: ChatId, id: &str, state: RouteState, reason: RouteReason) {
+        info!(
+            "{}",
+            route_line(
+                chat,
+                id,
+                state,
+                reason,
+                self.settings.profile.is_none(),
+                self.settings.resolve_profile()
+            )
+        );
+    }
+
     /// The session for this chat: reuse it, or open a new one when the rollover
     /// rule says so. The caller holds the chat's busy flag, so the plan sees
     /// no running turn and no pending approval.
@@ -696,6 +782,7 @@ where
                     warn!("cannot save the session index: {e}");
                     return Err(Fail::State);
                 }
+                self.route(chat, &id, RouteState::Resumed, RouteReason::First);
                 Ok(id)
             }
             (Plan::NewSession { reason }, _) => {
@@ -707,17 +794,22 @@ where
                     )
                     .await;
                 }
-                self.open_new(chat).await
+                let why = match reason {
+                    NewReason::Idle => RouteReason::Idle,
+                    NewReason::Forced => RouteReason::Rollover,
+                    NewReason::NoSession => RouteReason::First,
+                };
+                self.open_new(chat, why).await
             }
-            (Plan::Reuse, None) => self.open_new(chat).await,
+            (Plan::Reuse, None) => self.open_new(chat, RouteReason::First).await,
         }
     }
 
-    async fn open_new(&self, chat: ChatId) -> Result<String, Fail> {
+    async fn open_new(&self, chat: ChatId, reason: RouteReason) -> Result<String, Fail> {
         let open = self
             .tole
             .create_session(
-                self.settings.profile.as_deref(),
+                self.settings.resolve_profile(),
                 self.settings.cwd.as_deref(),
             )
             .await?;
@@ -728,6 +820,7 @@ where
             warn!("cannot save the session index: {e}");
             return Err(Fail::State);
         }
+        self.route(chat, &id, RouteState::New, reason);
         Ok(id)
     }
 
@@ -771,7 +864,7 @@ where
                     .tole
                     .resume_session(
                         session_id,
-                        self.settings.profile.as_deref(),
+                        self.settings.resolve_profile(),
                         self.settings.cwd.as_deref(),
                     )
                     .await
@@ -784,10 +877,13 @@ where
                              is not carried over.",
                         )
                         .await;
-                        self.open_new(chat).await?
+                        self.open_new(chat, RouteReason::Fallback).await?
                     }
                     Err(e) => return Err(e.into()),
                 };
+                if sid != session_id {
+                    self.route(chat, &sid, RouteState::Resumed, RouteReason::Fallback);
+                }
                 let out = self.tole.prompt(&sid, text).await?;
                 Ok((sid, out))
             }
@@ -1368,7 +1464,7 @@ where
                 )
                 .await;
         }
-        let result = self.open_new(chat).await;
+        let result = self.open_new(chat, RouteReason::Rollover).await;
         self.with(|i| i.chats.entry(chat).or_default().busy = false);
         match result {
             Ok(_) => self.say(chat, "Started a new session.").await,
@@ -1447,6 +1543,53 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_line_names_state_reason_and_the_resolved_profile() {
+        let l = |state, reason, fallback, profile| {
+            route_line(ChatId(7), "s-1", state, reason, fallback, profile)
+        };
+        assert_eq!(
+            l(RouteState::New, RouteReason::First, true, None),
+            "route: chat=7 session=s-1 state=new reason=first fallback=true profile=tole-default"
+        );
+        assert_eq!(
+            l(RouteState::New, RouteReason::First, false, Some("main")),
+            "route: chat=7 session=s-1 state=new reason=first fallback=false profile=main"
+        );
+        assert_eq!(
+            l(
+                RouteState::Resumed,
+                RouteReason::Idle,
+                true,
+                Some("someone")
+            ),
+            "route: chat=7 session=s-1 state=resumed reason=idle fallback=true profile=someone"
+        );
+        assert_eq!(
+            l(RouteState::Resumed, RouteReason::Fallback, true, None),
+            "route: chat=7 session=s-1 state=resumed reason=fallback fallback=true \
+             profile=tole-default"
+        );
+        for (r, word) in [
+            (RouteReason::First, "first"),
+            (RouteReason::Idle, "idle"),
+            (RouteReason::Rollover, "rollover"),
+            (RouteReason::Fallback, "fallback"),
+        ] {
+            assert!(l(RouteState::New, r, true, None).contains(&format!("reason={word} ")));
+        }
+    }
+
+    #[test]
+    fn resolve_profile_prefers_profile_over_the_default() {
+        let mut s = AppSettings::default();
+        assert_eq!(s.resolve_profile(), None);
+        s.default_profile = Some("someone".into());
+        assert_eq!(s.resolve_profile(), Some("someone"));
+        s.profile = Some("main".into());
+        assert_eq!(s.resolve_profile(), Some("main"));
+    }
 
     #[test]
     fn only_a_matching_status_counts_as_applied() {
