@@ -92,6 +92,7 @@ when the roadmap step that needs them lands:
 | `approvals` | Render approval rows as buttons; map answers to allow or deny; timeouts are denials. |
 | `telegram` | Telegram adapter (long polling, rendering, buttons). |
 | `notify` | Optional webhook receiver (verify, dedupe, hub of announced approvals and turn ends); polling stays as the fallback. |
+| `render` | Message splitter and single-message truncation shared by both adapters, parameterized by the platform limit (Telegram 4096, Discord 2000 UTF-16 units; 20 parts) (#35). |
 
 When the Discord adapter arrives, the common adapter trait is extracted from
 the two concrete adapters and the workspace may split into a library crate plus

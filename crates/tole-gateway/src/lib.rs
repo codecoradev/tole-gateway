@@ -31,6 +31,7 @@ pub mod discord;
 pub mod error;
 pub mod laya;
 pub mod notify;
+pub(crate) mod render;
 pub mod runtime;
 pub mod secret;
 pub mod sessions;

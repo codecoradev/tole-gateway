@@ -11,6 +11,9 @@ and this project uses `0.x` versions until the owner decides otherwise.
 - The Discord adapter, slice 1 (issue #32; the epic's second channel): a thin gateway-websocket client (identify, heartbeat, reconnect with resume and backoff) plus the REST text flow — DM messages from allowlisted or paired users become prompts, replies split on the 2000-character limit, typing indicator included. Selected with `channel = "discord"` and configured under `[discord]` (`TOLE_GATEWAY_DISCORD_TOKEN`). Tested against fakes only.
 - The Discord adapter, slice 2 (issue #32): approvals on Discord. A prompt is one message with Approve/Deny buttons whose custom ids are the app's button data; a press arrives as an interaction, is acknowledged at once with a type-6 callback over REST (Discord has no callback-answer on the gateway socket), and reaches the app as a button press like on Telegram. The outcome replaces the prompt text and strips the buttons through a message edit; a press on a button nobody remembers is ignored, never an error. Cron results need no Discord code: they travel the same `send_text` leg as every reply. Tested against fakes only.
 
+### Changed
+- The message splitter and credential resolution are shared by both adapters (#35): the top-level `render` module holds the splitter and the single-message truncation, parameterized by the platform limit (Telegram 4096, Discord 2000 UTF-16 units), and one helper resolves the bot token for either channel. No behavior change.
+
 ### Fixed
 - Decisions follow tole's first-decision-only route (tole #938). A `409` answer (the request was already decided the other way, or had expired) is reported as "already approved/denied/expired" instead of "could not record", and no denial is queued for it. An Allow whose answer was lost is retried once, which lets tole finish the audit and start the resume; before, the gateway watched a session that never resumed.
 
