@@ -74,6 +74,15 @@ pairing_ttl_secs = 600
 # Start a new session after this many hours without an owner message (>= 1).
 rollover_hours = 4
 
+# [escalation_presets.<name>]
+# Specialists the default (fallback) session may propose escalating to (HITL:
+# nothing opens until the owner taps Accept). Name: [a-z0-9_-]{1,64}.
+# handles = tole handles of the specialist session (at least one).
+# budget   = estimated budget of the specialist session.
+# [escalation_presets.reviewer]
+# handles = ["@review"]
+# budget = 5000
+
 [notify]
 # Receiver for tole's signed outbound webhooks. OFF by default; see docs/notify.md.
 # It is plain HTTP on loopback: put your own reverse proxy in front of it, or use a

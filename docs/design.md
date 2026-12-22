@@ -50,6 +50,16 @@ logic. Sessions, tools, approvals, budgets and storage stay in tole.
 - Every session open or resume logs one transparency line at INFO:
   `route: chat=X session=Y state=new|resumed reason=first|idle|rollover|fallback
   fallback=true|false profile=<name|tole-default>`.
+- Escalation suggestions (tole#977 part 2, #39): the fallback session may end
+  a reply with `escalate: topic=..; handles=..; rationale=..; preset=..;
+  budget=..`. The gateway renders it as Accept / Dismiss buttons — nothing
+  opens and no persona token is spent before Accept (HITL); Accept opens the
+  specialist session under the preset's name (or the first handle), dismissal
+  clears and logs. Anti-nag: one open suggestion per conversation and a
+  dismissed topic is not re-proposed there.
+- Presets are config data (`[escalation_presets.<name>]`: `handles`,
+  `budget`); a suggestion can only name a configured preset. The doctor lists
+  them.
 - A new session starts after **4 hours without a message from the owner**, or
   on `/new`.
   - Only the owner's messages count toward the idle time.
@@ -95,6 +105,7 @@ when the roadmap step that needs them lands:
 | `auth` | Allowlist check and one-time pairing. |
 | `sessions` | Chat-to-session index and the 4-hour rollover rule. |
 | `approvals` | Render approval rows as buttons; map answers to allow or deny; timeouts are denials. |
+| `escalation` | Parse `escalate:` proposals, resolve against config presets with the anti-nag state (one open suggestion per conversation, dismissed topics remembered), render the suggestion and its Accept / Dismiss buttons (#39). |
 | `telegram` | Telegram adapter (long polling, rendering, buttons). |
 | `notify` | Optional webhook receiver (verify, dedupe, hub of announced approvals and turn ends); polling stays as the fallback. |
 | `render` | Message splitter and single-message truncation shared by both adapters, parameterized by the platform limit (Telegram 4096, Discord 2000 UTF-16 units; 20 parts) (#35). |

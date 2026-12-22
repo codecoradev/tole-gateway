@@ -1548,3 +1548,184 @@ async fn laya_guard_fails_open_on_http_error_malformed_and_timeout() {
     assert_eq!(r.tole.requests_to("/sessions/srv-1/prompt").len(), 3);
     handle.join().unwrap();
 }
+
+// === Escalation suggestions (issue #39) ===
+
+async fn suggestion_rig(presets: &str) -> Rig {
+    rig_with(&[OWNER], |s| {
+        s.default_profile = Some("default".into());
+        let cfg: tole_gateway::config::Config =
+            toml::from_str(&format!("{}\n{presets}", "[tole]\nprofile = \"default\"\n"))
+                .expect("preset toml");
+        s.escalation_presets = cfg.escalation_presets;
+    })
+    .await
+}
+
+const PRICING_PROPOSAL: &str = "The question is about pricing.\nescalate: topic=pricing; rationale=the question needs the pricing view; preset=reviewer; budget=400000";
+
+#[tokio::test]
+async fn an_escalation_suggestion_is_text_and_buttons_until_accepted() {
+    let r = suggestion_rig(
+        "[escalation_presets.reviewer]\nhandles = [\"reviewer\"]\nbudget = 500000\n",
+    )
+    .await;
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some(PRICING_PROPOSAL)));
+    r.app.handle(msg(OWNER, OWNER, "how much is it?")).await;
+    wait_until("the suggestion buttons", || {
+        !r.tg.sent_messages().is_empty()
+    })
+    .await;
+
+    let last = texts(&r.tg).last().unwrap().clone();
+    assert!(last.contains("Escalation suggested"), "{last:?}");
+    assert!(last.contains("reviewer"), "{last:?}");
+    assert!(
+        last.contains("the question needs the pricing view"),
+        "{last:?}"
+    );
+    assert!(last.contains("Preset: reviewer"), "{last:?}");
+    // The preset's budget wins; the proposal's number is ignored by design.
+    assert!(last.contains("Budget estimate: 500000"), "{last:?}");
+    assert!(
+        last.contains("Nothing opens until you press Accept."),
+        "{last:?}"
+    );
+
+    // HITL: no specialist session exists before the tap.
+    assert_eq!(post_sessions(&r.tole), 1, "only the fallback session");
+    assert_no_secrets(&r);
+}
+
+#[tokio::test]
+async fn accepting_a_suggestion_opens_the_specialist_session() {
+    let r = suggestion_rig(
+        "[escalation_presets.reviewer]\nhandles = [\"reviewer\"]\nbudget = 500000\n",
+    )
+    .await;
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some(PRICING_PROPOSAL)));
+    r.app.handle(msg(OWNER, OWNER, "how much is it?")).await;
+    wait_until("the suggestion buttons", || {
+        !r.tg.sent_messages().is_empty()
+    })
+    .await;
+
+    let accept = button(&r.tg, 0);
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("specialist ready")));
+    r.app.handle(press(OWNER, OWNER, &accept)).await;
+    wait_until("the specialist session", || post_sessions(&r.tole) == 2).await;
+
+    let posts = r
+        .tole
+        .requests()
+        .into_iter()
+        .filter(|q| q.method == "POST" && q.path == "/sessions")
+        .collect::<Vec<_>>();
+    assert_eq!(posts[1].body["profile"], "reviewer", "the preset names it");
+    assert_eq!(
+        texts(&r.tg).last().unwrap(),
+        "Escalation accepted: the specialist session is open. Send your message."
+    );
+    assert_no_secrets(&r);
+}
+
+#[tokio::test]
+async fn dismissing_clears_the_suggestion_and_the_topic_stays_dismissed() {
+    let r = suggestion_rig(
+        "[escalation_presets.reviewer]\nhandles = [\"reviewer\"]\nbudget = 500000\n",
+    )
+    .await;
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some(PRICING_PROPOSAL)));
+    r.app.handle(msg(OWNER, OWNER, "how much is it?")).await;
+    wait_until("the suggestion buttons", || {
+        !r.tg.sent_messages().is_empty()
+    })
+    .await;
+
+    let dismiss = button(&r.tg, 1);
+    r.app.handle(press(OWNER, OWNER, &dismiss)).await;
+    // Dismissal is silent to the chat and logged; the state is cleared inline
+    // by the press handler, so the follow-up proposal can be asserted at once.
+
+    // The same topic again: suppressed, no second suggestion.
+    let buttons_before =
+        r.tg.sent_messages()
+            .iter()
+            .filter(|m| m["reply_markup"]["inline_keyboard"].is_array())
+            .count();
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some(PRICING_PROPOSAL)));
+    r.app.handle(msg(OWNER, OWNER, "asked again")).await;
+    wait_until("the second reply", || texts(&r.tg).len() > 2).await;
+    let buttons_after =
+        r.tg.sent_messages()
+            .iter()
+            .filter(|m| m["reply_markup"]["inline_keyboard"].is_array())
+            .count();
+    assert_eq!(buttons_before, buttons_after, "no new suggestion");
+    assert_eq!(post_sessions(&r.tole), 1, "nothing opened on a dismissal");
+}
+
+#[tokio::test]
+async fn an_open_suggestion_blocks_a_second_one() {
+    let r = suggestion_rig(
+        "[escalation_presets.reviewer]\nhandles = [\"reviewer\"]\nbudget = 500000\n",
+    )
+    .await;
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some(PRICING_PROPOSAL)));
+    r.app.handle(msg(OWNER, OWNER, "how much is it?")).await;
+    wait_until("the suggestion buttons", || {
+        !r.tg.sent_messages().is_empty()
+    })
+    .await;
+
+    // A different topic while one is open: AlreadyOpen, no second buttons.
+    let other = "Also needs research.\nescalate: topic=research; handles=@scout; rationale=needs a scout; budget=200000";
+    let buttons_before =
+        r.tg.sent_messages()
+            .iter()
+            .filter(|m| m["reply_markup"]["inline_keyboard"].is_array())
+            .count();
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some(other)));
+    r.app.handle(msg(OWNER, OWNER, "and this one?")).await;
+    wait_until("the second reply", || texts(&r.tg).len() > 2).await;
+    let buttons_after =
+        r.tg.sent_messages()
+            .iter()
+            .filter(|m| m["reply_markup"]["inline_keyboard"].is_array())
+            .count();
+    assert_eq!(buttons_before, buttons_after, "one open suggestion max");
+}
+
+#[tokio::test]
+async fn an_unknown_preset_produces_no_suggestion() {
+    let r = suggestion_rig(
+        "[escalation_presets.reviewer]\nhandles = [\"reviewer\"]\nbudget = 500000\n",
+    )
+    .await;
+    let bogus = "Needs help.\nescalate: topic=ghost; rationale=nobody; preset=ghost; budget=1";
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some(bogus)));
+    r.app.handle(msg(OWNER, OWNER, "help")).await;
+    wait_until("the plain reply", || !texts(&r.tg).is_empty()).await;
+
+    assert!(
+        !texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("Escalation suggested")),
+        "an unknown preset is never suggested"
+    );
+    assert!(
+        !r.tg
+            .sent_messages()
+            .iter()
+            .any(|m| m["reply_markup"]["inline_keyboard"].is_array()),
+        "no buttons without a valid preset"
+    );
+}
