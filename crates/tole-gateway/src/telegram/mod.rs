@@ -172,7 +172,7 @@ impl TelegramAdapter {
 }
 
 fn split_or_placeholder(text: &str) -> Vec<String> {
-    let parts = render::split_message(text);
+    let parts = render::split(text);
     if parts.is_empty() {
         vec!["(empty message)".to_string()]
     } else {
@@ -236,7 +236,7 @@ impl ChatPort for TelegramAdapter {
         let text = if text.trim().is_empty() {
             "(empty message)".to_string()
         } else {
-            render::truncate_one(text)
+            render::truncate(text)
         };
         let body = json!({
             "chat_id": message.chat.0,

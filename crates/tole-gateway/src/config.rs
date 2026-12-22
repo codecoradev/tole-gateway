@@ -515,36 +515,32 @@ impl Config {
     /// `telegram.bot_token_file`, then `telegram.bot_token`.
     pub fn bot_token(&self, env: EnvFn<'_>) -> Result<Secret, ConfigError> {
         let t = &self.telegram;
-        if let Some(v) = env_value(env, ENV_BOT_TOKEN) {
-            return nonblank(Secret::new(v), &format!("env {ENV_BOT_TOKEN}"));
-        }
-        if let Some(p) = &t.bot_token_file {
-            return read_secret_file(p, "telegram.bot_token_file");
-        }
-        if let Some(s) = &t.bot_token {
-            return nonblank(s.clone(), "telegram.bot_token");
-        }
-        Err(ConfigError::Missing(format!(
-            "no Telegram bot token: set {ENV_BOT_TOKEN}, telegram.bot_token_file or telegram.bot_token"
-        )))
+        resolve_bot_token(
+            env,
+            BotTokenSources {
+                env_var: ENV_BOT_TOKEN,
+                token_file: t.bot_token_file.as_deref(),
+                inline: t.bot_token.as_ref(),
+                section: "telegram",
+                channel: "Telegram",
+            },
+        )
     }
 
     /// Resolve the Discord bot token: environment, then
     /// `discord.bot_token_file`, then `discord.bot_token`.
     pub fn discord_token(&self, env: EnvFn<'_>) -> Result<Secret, ConfigError> {
         let d = &self.discord;
-        if let Some(v) = env_value(env, ENV_DISCORD_TOKEN) {
-            return nonblank(Secret::new(v), &format!("env {ENV_DISCORD_TOKEN}"));
-        }
-        if let Some(p) = &d.bot_token_file {
-            return read_secret_file(p, "discord.bot_token_file");
-        }
-        if let Some(s) = &d.bot_token {
-            return nonblank(s.clone(), "discord.bot_token");
-        }
-        Err(ConfigError::Missing(format!(
-            "no Discord bot token: set {ENV_DISCORD_TOKEN}, discord.bot_token_file or discord.bot_token"
-        )))
+        resolve_bot_token(
+            env,
+            BotTokenSources {
+                env_var: ENV_DISCORD_TOKEN,
+                token_file: d.bot_token_file.as_deref(),
+                inline: d.bot_token.as_ref(),
+                section: "discord",
+                channel: "Discord",
+            },
+        )
     }
 
     /// Check every value and report all problems at once. An empty allowlist
@@ -645,6 +641,45 @@ impl Config {
 /// blank value is reported as `Some("")` so callers can reject it.
 fn env_value(env: EnvFn<'_>, key: &str) -> Option<String> {
     env(key)
+}
+
+/// Where a channel's bot token may come from, in resolution order.
+struct BotTokenSources<'a> {
+    /// Environment variable name.
+    env_var: &'static str,
+    /// The configured token file.
+    token_file: Option<&'a Path>,
+    /// The inline config value.
+    inline: Option<&'a Secret>,
+    /// The config table name (`telegram` or `discord`), for the key names.
+    section: &'static str,
+    /// The channel name in the missing-credential error (`Telegram`,
+    /// `Discord`).
+    channel: &'static str,
+}
+
+/// Resolve a bot token shared by every channel: environment, then the token
+/// file (with its permission and ownership checks), then the inline value.
+/// Error texts are the ones the per-channel accessors always produced.
+fn resolve_bot_token(env: EnvFn<'_>, s: BotTokenSources<'_>) -> Result<Secret, ConfigError> {
+    if let Some(v) = env_value(env, s.env_var) {
+        return nonblank(Secret::new(v), &format!("env {}", s.env_var));
+    }
+    if let Some(p) = s.token_file {
+        return read_secret_file(p, &format!("{}.bot_token_file", s.section));
+    }
+    if let Some(secret) = s.inline {
+        return nonblank(secret.clone(), &format!("{}.bot_token", s.section));
+    }
+    let BotTokenSources {
+        env_var,
+        section,
+        channel,
+        ..
+    } = s;
+    Err(ConfigError::Missing(format!(
+        "no {channel} bot token: set {env_var}, {section}.bot_token_file or {section}.bot_token"
+    )))
 }
 
 fn nonblank(s: Secret, what: &str) -> Result<Secret, ConfigError> {

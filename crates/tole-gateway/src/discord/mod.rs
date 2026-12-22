@@ -134,7 +134,7 @@ impl DiscordAdapter {
     }
 
     async fn send_parts(&self, chat: ChatId, text: &str) -> Result<MessageRef, ChatError> {
-        let parts = render::split_message(text);
+        let parts = render::split(text);
         let mut sent: Option<MessageRef> = None;
         for part in parts.iter() {
             // Parts already sent are never resent by the caller; a failure
@@ -193,7 +193,7 @@ impl ChatPort for DiscordAdapter {
         let text = if text.trim().is_empty() {
             "(empty message)".to_string()
         } else {
-            render::truncate_one(text)
+            render::truncate(text)
         };
         self.api
             .edit_message(
@@ -231,7 +231,7 @@ impl ChatPort for DiscordAdapter {
             .edit_message(
                 message.chat.0,
                 message.message_id,
-                &json!({ "content": render::truncate_one(text) }),
+                &json!({ "content": render::truncate(text) }),
             )
             .await
     }
@@ -271,7 +271,7 @@ fn approval_body(text: &str, rows: &[Vec<crate::channel::Button>]) -> Result<Val
         components.push(json!({ "type": 1, "components": out }));
     }
     Ok(json!({
-        "content": render::truncate_one(text),
+        "content": render::truncate(text),
         "components": components,
     }))
 }
