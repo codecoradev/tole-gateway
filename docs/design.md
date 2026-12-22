@@ -60,6 +60,13 @@ logic. Sessions, tools, approvals, budgets and storage stay in tole.
 - Presets are config data (`[escalation_presets.<name>]`: `handles`,
   `budget`); a suggestion can only name a configured preset. The doctor lists
   them.
+- Mention routing (tole#969 part 1, #41): a message starting with `@handle`
+  routes to that persona's session. Resolution: explicit `[gateway.mentions]`
+  entry > identity mapping (the handle names the profile) > the fallback
+  profile with a notice in the reply — never a silent generic session.
+- A persona session is one durable session per (chat, handle), exempt from
+  the 4-hour idle rollover; a serve-side rejection of its id opens a fresh
+  one under the same handle. Its approvals surface in the origin chat.
 - A new session starts after **4 hours without a message from the owner**, or
   on `/new`.
   - Only the owner's messages count toward the idle time.

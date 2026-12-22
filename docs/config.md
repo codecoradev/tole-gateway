@@ -99,3 +99,12 @@ a user name or password (the `user:password@` part before the host); use the tok
 keys instead.
 
 Secrets are never printed: errors and `Debug` output show `***` or omit them.
+
+### `gateway.mentions`
+
+Mapping table for mention routing (issue #41): `handle = "profile-name"`.
+A message starting with `@handle` routes to a durable persona session under
+that profile. Handles with no entry use the handle itself as the profile
+name; when serve refuses it, the gateway falls back to the configured
+fallback profile and says so in the reply. Names follow the profile name
+rule.

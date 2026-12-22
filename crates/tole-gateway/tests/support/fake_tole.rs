@@ -131,7 +131,7 @@ struct Inner {
     dormant: HashMap<String, Vec<Value>>,
     /// A prompt to an unknown session answers the real server's 500.
     unknown_prompt_500: bool,
-    failures: Vec<(String, String, u16, String)>,
+    failures: Vec<(String, String, u16, String, bool)>,
     /// The next decision is applied and then answered with a 500 (an ambiguous
     /// failure: the verdict took effect, its audit write did not).
     apply_then_fail: bool,
@@ -314,7 +314,7 @@ impl FakeTole {
         self.with(|s| s.decisions.clone())
     }
 
-    /// Make `method path` (decoded path, no query) answer `status {"error": text}`.
+    /// Make `method path` (decoded path, no query) answer `status {"error": error_text}`.
     pub fn fail(&self, method: &str, path: &str, status: u16, error_text: &str) {
         self.fail_with_body(
             method,
@@ -328,7 +328,22 @@ impl FakeTole {
     pub fn fail_with_body(&self, method: &str, path: &str, status: u16, body: &str) {
         self.with(|s| {
             s.failures
-                .push((method.into(), path.into(), status, body.into()))
+                .push((method.into(), path.into(), status, body.into(), false))
+        });
+    }
+
+    /// Like [`FakeTole::fail`] but the route fails exactly once: the first
+    /// request consumes it and the next one routes normally (issue #41: the
+    /// missing-profile fallback re-opens the session and must succeed).
+    pub fn fail_once(&self, method: &str, path: &str, status: u16, error_text: &str) {
+        self.with(|s| {
+            s.failures.push((
+                method.into(),
+                path.into(),
+                status,
+                json!({ "error": error_text }).to_string(),
+                true,
+            ))
         });
     }
 
@@ -466,12 +481,16 @@ async fn handle(State(state): State<Shared>, req: Request) -> Response {
         if raw_path != "/health" && !auth_ok {
             return json_response(401, json!({"error": "unauthorized"}));
         }
-        if let Some((_, _, status, body)) = s
+        if let Some(pos) = s
             .failures
             .iter()
-            .find(|(m, p, _, _)| *m == method && (*p == decoded_path || *p == raw_path))
+            .position(|(m, p, ..)| *m == method && (*p == decoded_path || *p == raw_path))
         {
-            return raw_response(*status, body.clone());
+            let (_, _, status, body, once) = s.failures[pos].clone();
+            if once {
+                s.failures.remove(pos);
+            }
+            return raw_response(status, body);
         }
         route(&mut s, &method, &segments, &query, &body_json)
     };

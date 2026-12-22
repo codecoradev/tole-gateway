@@ -1729,3 +1729,127 @@ async fn an_unknown_preset_produces_no_suggestion() {
         "no buttons without a valid preset"
     );
 }
+
+// === Mention routing, slice A (issue #41) ===
+
+#[tokio::test]
+async fn a_mention_routes_to_a_durable_persona_session() {
+    let r = rig(&[OWNER]).await;
+
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("persona answer 1")));
+    r.app
+        .handle(msg(OWNER, OWNER, "@tester check the market"))
+        .await;
+    wait_until("the persona session", || post_sessions(&r.tole) == 1).await;
+    assert_eq!(
+        r.tole
+            .requests()
+            .into_iter()
+            .filter(|q| q.method == "POST" && q.path == "/sessions")
+            .collect::<Vec<_>>()[0]
+            .body["profile"],
+        "tester",
+        "identity mapping: the handle names the profile"
+    );
+
+    // A second mention of the same persona: the same session, no new open.
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("persona answer 2")));
+    r.app.handle(msg(OWNER, OWNER, "@tester and again")).await;
+    wait_until("the second answer", || texts(&r.tg).len() > 1).await;
+    assert_eq!(post_sessions(&r.tole), 1, "the persona session is durable");
+    assert_eq!(texts(&r.tg).last().unwrap(), "persona answer 2");
+}
+
+#[tokio::test]
+async fn an_explicit_mentions_entry_overrides_identity() {
+    let r = rig_with(&[OWNER], |s| {
+        s.mentions.insert("tester".into(), "specialist".into());
+    })
+    .await;
+
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("specialist here")));
+    r.app.handle(msg(OWNER, OWNER, "@tester hello")).await;
+    wait_until("the specialist session", || post_sessions(&r.tole) == 1).await;
+    let posts = r
+        .tole
+        .requests()
+        .into_iter()
+        .filter(|q| q.method == "POST" && q.path == "/sessions")
+        .collect::<Vec<_>>();
+    assert_eq!(posts[0].body["profile"], "specialist", "explicit wins");
+}
+
+#[tokio::test]
+async fn an_unknown_persona_profile_falls_back_with_a_notice() {
+    let r = rig_with(&[OWNER], |s| {
+        s.default_profile = Some("default".into());
+    })
+    .await;
+    // Serve has no profile named `ghost`: the first open fails, the gateway
+    // falls back to the fallback profile and re-opens, saying so.
+    r.tole
+        .fail_once("POST", "/sessions", 400, "unknown profile: ghost");
+
+    r.app.handle(msg(OWNER, OWNER, "@ghost do the thing")).await;
+    wait_until("the failed open and the fallback open", || {
+        post_sessions(&r.tole) >= 2
+    })
+    .await;
+    let posts = r
+        .tole
+        .requests()
+        .into_iter()
+        .filter(|q| q.method == "POST" && q.path == "/sessions")
+        .collect::<Vec<_>>();
+    assert_eq!(posts.len(), 2, "the failed open, then the fallback open");
+    assert_eq!(posts[0].body["profile"], "ghost", "identity first");
+    assert_eq!(
+        posts[1].body["profile"], "default",
+        "the fallback profile is used"
+    );
+    let said = texts(&r.tg).join("\n");
+    assert!(
+        said.contains("no profile for @ghost"),
+        "the notice names the handle: {said:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_persona_approval_surfaces_in_the_origin_chat() {
+    let r = rig(&[OWNER]).await;
+
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("persona ready")));
+    r.app.handle(msg(OWNER, OWNER, "@tester do it")).await;
+    wait_until("the persona session", || post_sessions(&r.tole) == 1).await;
+
+    script_approval(&r.tole, "apr-1");
+    r.app
+        .handle(msg(OWNER, OWNER, "@tester run the write"))
+        .await;
+
+    let all = texts(&r.tg);
+    assert!(
+        all.iter()
+            .any(|t| t.contains("write notes.md") || t.contains("write_file")),
+        "the approval surfaces in the origin chat: {all:?}"
+    );
+    let allow = button(&r.tg, 0);
+
+    let app = Arc::clone(&r.app);
+    let task = tokio::spawn(async move { app.handle(press(OWNER, OWNER, &allow)).await });
+    wait_until("the decision", || !r.tole.decisions().is_empty()).await;
+    r.tole
+        .add_message("srv-1", "assistant", "done after approval");
+    task.await.unwrap();
+
+    assert_eq!(
+        r.tole.decisions(),
+        vec![("apr-1".to_owned(), "allow".to_owned())]
+    );
+    assert_eq!(texts(&r.tg).last().unwrap(), "done after approval");
+    assert_no_secrets(&r);
+}
