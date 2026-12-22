@@ -112,6 +112,10 @@ fn run(config: PathBuf, check: bool) -> ExitCode {
                         "is NOT reachable (the gateway would keep retrying)"
                     }
                 );
+                println!(
+                    "tole-gateway: default profile {}",
+                    report.effective_profile_name()
+                );
             }
             ExitCode::SUCCESS
         }

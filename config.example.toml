@@ -32,6 +32,9 @@ url = "http://127.0.0.1:7801"
 # basic_password = "..."
 # tole profile every chat session opens under: [a-z0-9_-]{1,64}.
 # profile = "telegram"
+# The fallback profile when `profile` is unset (same rule). Unset: tole's own
+# default profile.
+# default_profile = "telegram"
 # Working directory for new sessions; the serve workspace when unset.
 # cwd = "/home/me/project"
 # Timeout for ordinary requests, in seconds (> 0).
