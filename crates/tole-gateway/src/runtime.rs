@@ -26,6 +26,8 @@ pub struct CheckReport {
     pub tole_reachable: bool,
     /// The profile a chat session opens under, or `None` for tole's default.
     pub effective_profile: Option<String>,
+    /// The configured escalation presets, sorted by name (issue #39).
+    pub escalation_presets: Vec<String>,
 }
 
 impl CheckReport {
@@ -89,6 +91,7 @@ pub async fn run_gateway(
         return Ok(CheckReport {
             tole_reachable,
             effective_profile: cfg.session_profile().map(str::to_owned),
+            escalation_presets: cfg.escalation_presets.keys().cloned().collect(),
         });
     }
 
@@ -243,6 +246,7 @@ where
     Ok(CheckReport {
         tole_reachable,
         effective_profile: cfg.session_profile().map(str::to_owned),
+        escalation_presets: cfg.escalation_presets.keys().cloned().collect(),
     })
 }
 
@@ -277,11 +281,13 @@ mod tests {
         let explicit = CheckReport {
             tole_reachable: true,
             effective_profile: Some("someone".into()),
+            escalation_presets: vec!["reviewer".into()],
         };
         assert_eq!(explicit.effective_profile_name(), "someone");
         let own = CheckReport {
             tole_reachable: false,
             effective_profile: None,
+            escalation_presets: Vec::new(),
         };
         assert_eq!(own.effective_profile_name(), "tole-default");
     }

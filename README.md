@@ -98,6 +98,25 @@ message was routed to.
   (`fallback` is true when `tole.profile` is unset).
 - `tole-gateway --check` prints the effective default profile.
 
+## Escalation suggestions (HITL)
+
+The fallback session may propose a specialist, but nothing opens until you tap
+Accept — no persona session, no persona tokens, no tool grants happen before
+that tap, and dismissing is free.
+
+- A proposal is the last line of a reply in the form
+  `escalate: topic=<slug>; handles=<a,b>; rationale=<text>; preset=<name>; budget=<n>`
+  (`topic` and at least one of `handles` / `preset` are required). The gateway
+  renders it as one message with Accept / Dismiss buttons, showing the handles,
+  the rationale, the preset and the budget estimate.
+- Accept opens the specialist session under the preset's name (or the first
+  handle when no preset applies) and the chat is told the session is open.
+- Anti-nag: at most one open suggestion per conversation, and a dismissed topic
+  is not proposed again in the same conversation.
+- Presets are config data under `[escalation_presets.<name>]`
+  (`handles`, `budget`): a suggestion can only name a configured preset, never
+  one the model invents. `tole-gateway --check` lists them.
+
 ## Security model
 
 - Allowlist or pairing only; messages from anyone else are dropped silently.

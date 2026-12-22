@@ -116,6 +116,14 @@ fn run(config: PathBuf, check: bool) -> ExitCode {
                     "tole-gateway: default profile {}",
                     report.effective_profile_name()
                 );
+                println!(
+                    "tole-gateway: escalation presets {}",
+                    if report.escalation_presets.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        report.escalation_presets.join(", ")
+                    }
+                );
             }
             ExitCode::SUCCESS
         }

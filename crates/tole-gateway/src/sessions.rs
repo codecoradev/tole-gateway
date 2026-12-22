@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::channel::ChatId;
+use crate::escalation::Suggestion;
 
 /// A source of the current time in milliseconds since the Unix epoch.
 pub trait Clock: Send + Sync {
@@ -52,6 +53,14 @@ pub struct ChatSession {
     pub created_ms: u64,
     /// Time of the last message from the owner, ms since the Unix epoch.
     pub last_owner_ms: u64,
+    /// The open escalation suggestion of this conversation, if any (issue
+    /// #39). At most one per conversation.
+    #[serde(default)]
+    pub suggestion: Option<Suggestion>,
+    /// Topics the owner dismissed in this conversation; never proposed again
+    /// here.
+    #[serde(default)]
+    pub dismissed: Vec<String>,
 }
 
 /// Why a new session is planned.
@@ -197,8 +206,41 @@ impl SessionIndex {
                 session_id: session_id.to_owned(),
                 created_ms: now_ms,
                 last_owner_ms: now_ms,
+                suggestion: None,
+                dismissed: Vec::new(),
             },
         );
+        self.commit(next)
+    }
+
+    /// Record an open suggestion for the chat. No-op for an unknown chat.
+    pub fn set_suggestion(
+        &mut self,
+        chat: ChatId,
+        suggestion: Option<Suggestion>,
+    ) -> Result<(), IndexError> {
+        let mut next = self.chats.clone();
+        match next.get_mut(&chat.0) {
+            Some(s) => s.suggestion = suggestion,
+            None => return Ok(()),
+        }
+        self.commit(next)
+    }
+
+    /// Dismiss the open suggestion of the chat (cleared, topic remembered).
+    /// No-op for an unknown chat.
+    pub fn dismiss_suggestion(&mut self, chat: ChatId) -> Result<(), IndexError> {
+        let mut next = self.chats.clone();
+        match next.get_mut(&chat.0) {
+            Some(s) => {
+                if let Some(old) = s.suggestion.take() {
+                    if !s.dismissed.contains(&old.topic) {
+                        s.dismissed.push(old.topic);
+                    }
+                }
+            }
+            None => return Ok(()),
+        }
         self.commit(next)
     }
 
@@ -289,7 +331,49 @@ mod tests {
             session_id: "srv-1".into(),
             created_ms: 0,
             last_owner_ms: last_owner,
+            suggestion: None,
+            dismissed: Vec::new(),
         }
+    }
+
+    #[test]
+    fn suggestion_state_persists_and_dismissal_remembers_the_topic() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = index_path(&dir);
+        let mut idx = SessionIndex::open(&p).unwrap();
+        idx.dismiss_suggestion(CHAT).unwrap();
+        idx.set_suggestion(CHAT, None).unwrap();
+        idx.record_new_session(CHAT, "s", 1).unwrap();
+        let s = Suggestion {
+            topic: "review".into(),
+            handles: vec!["@a".into()],
+            rationale: String::new(),
+            preset: None,
+            budget: None,
+        };
+        idx.set_suggestion(CHAT, Some(s.clone())).unwrap();
+        assert_eq!(
+            SessionIndex::open(&p)
+                .unwrap()
+                .get(CHAT)
+                .unwrap()
+                .suggestion,
+            Some(s)
+        );
+        idx.dismiss_suggestion(CHAT).unwrap();
+        let again = SessionIndex::open(&p).unwrap().get(CHAT).unwrap().clone();
+        assert!(again.suggestion.is_none());
+        assert_eq!(again.dismissed, vec!["review".to_string()]);
+        assert_eq!(
+            again,
+            ChatSession {
+                session_id: "s".into(),
+                created_ms: 1,
+                last_owner_ms: 1,
+                suggestion: None,
+                dismissed: vec!["review".to_string()],
+            }
+        );
     }
 
     #[test]
@@ -415,7 +499,9 @@ mod tests {
             Some(&ChatSession {
                 session_id: "srv-9".into(),
                 created_ms: 100,
-                last_owner_ms: 250
+                last_owner_ms: 250,
+                suggestion: None,
+                dismissed: Vec::new()
             })
         );
     }

@@ -20,7 +20,7 @@
 //!   user who sends the pairing code is paired.
 //! - Replies are short, secret-free sentences; message text is never logged.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,8 +30,9 @@ use tracing::{debug, info, warn};
 use crate::approvals::{ApprovalButtons, Resolve};
 use crate::auth::{Authorizer, PairOutcome, PairingCode, PairingCodeSource};
 use crate::channel::{ChatId, ChatPort, ChatSource, Inbound, MessageRef, UserId};
-use crate::config::Config;
+use crate::config::{Config, EscalationPreset};
 use crate::error::{ChatError, ToleError};
+use crate::escalation::{split_reply, Suggestion, SuggestionButtons, SuggestionPress};
 use crate::laya::{prompt_prefix_sha256, GuardVerdict, LayaGuard};
 use crate::notify::{NotifyHub, TurnCode, TurnFinished, TurnStatus};
 use crate::sessions::{can_force_new, plan, Clock, NewReason, Plan, SessionIndex};
@@ -73,6 +74,9 @@ pub struct AppSettings {
     pub sweep_interval: Duration,
     /// How long a pairing code stays valid (must match the authorizer).
     pub pairing_ttl: Duration,
+    /// The escalation presets a fallback-session suggestion may name (issue
+    /// #39). Empty: no suggestion is ever shown.
+    pub escalation_presets: BTreeMap<String, EscalationPreset>,
 }
 
 impl Default for AppSettings {
@@ -88,6 +92,7 @@ impl Default for AppSettings {
             typing_interval: Duration::from_secs(4),
             sweep_interval: Duration::from_secs(30),
             pairing_ttl: Duration::from_secs(600),
+            escalation_presets: BTreeMap::new(),
         }
     }
 }
@@ -101,6 +106,7 @@ impl AppSettings {
             cwd: cfg.tole.cwd.clone(),
             rollover: Duration::from_secs(cfg.sessions.rollover_hours.saturating_mul(3600)),
             pairing_ttl: Duration::from_secs(cfg.auth.pairing_ttl_secs),
+            escalation_presets: cfg.escalation_presets.clone(),
             ..Self::default()
         }
     }
@@ -136,6 +142,9 @@ enum RouteReason {
     Idle,
     Rollover,
     Fallback,
+    /// An escalation suggestion was accepted and a specialist session
+    /// opened (issue #39).
+    Escalation,
 }
 
 impl RouteReason {
@@ -145,8 +154,29 @@ impl RouteReason {
             RouteReason::Idle => "idle",
             RouteReason::Rollover => "rollover",
             RouteReason::Fallback => "fallback",
+            RouteReason::Escalation => "escalation",
         }
     }
+}
+
+/// The transparency line of an escalation suggestion event (issue #39): the
+/// suggestion, its acceptance and its dismissal. Pure; logged at INFO. No
+/// message text: the topic key and the preset name only.
+fn escalation_line(
+    chat: ChatId,
+    session: &str,
+    event: &str,
+    topic: &str,
+    preset: Option<&str>,
+) -> String {
+    format!(
+        "route: chat={} session={} state={} reason=escalation topic={} preset={}",
+        chat.0,
+        session,
+        event,
+        topic,
+        preset.unwrap_or("none")
+    )
 }
 
 /// The transparency line for one session-routing decision. Pure; the app
@@ -184,12 +214,17 @@ struct Pending {
 struct ChatRun {
     busy: bool,
     pending: Option<Pending>,
+    /// The message carrying the chat's open suggestion buttons (issue #39).
+    suggestion: Option<(Suggestion, MessageRef)>,
 }
 
 struct Inner<K: Clock, S: PairingCodeSource> {
     auth: Authorizer<K, S>,
     index: SessionIndex,
     buttons: ApprovalButtons,
+    /// Suggestion buttons (issue #39); an `e`-prefixed token never resolves
+    /// as an approval and vice versa.
+    suggestion_buttons: SuggestionButtons,
     chats: HashMap<ChatId, ChatRun>,
     pairing_mode: bool,
     pairing_expires_ms: Option<u64>,
@@ -420,6 +455,7 @@ where
                 auth,
                 index,
                 buttons: ApprovalButtons::new(),
+                suggestion_buttons: SuggestionButtons::new(),
                 chats: HashMap::new(),
                 pairing_mode,
                 pairing_expires_ms: None,
@@ -737,8 +773,19 @@ where
             Err(f) => self.report(chat, &f).await,
             Ok((sid, PromptOutcome::Reply { stop_reason, text })) => {
                 debug!("turn on {sid} ended: {stop_reason}");
-                self.say(chat, &reply_text(&stop_reason, text.as_deref()))
-                    .await;
+                let (shown, proposal) = split_reply(text.as_deref().unwrap_or(""));
+                match shown.is_empty() {
+                    true => {
+                        self.say(chat, &reply_text(&stop_reason, None)).await;
+                    }
+                    false => {
+                        self.say(chat, &reply_text(&stop_reason, Some(&shown)))
+                            .await
+                    }
+                }
+                if let Some(p) = proposal {
+                    self.offer_suggestion(chat, &sid, p).await;
+                }
             }
             Ok((sid, PromptOutcome::ApprovalRequired { approval })) => {
                 self.present_approval(chat, &sid, approval).await;
@@ -892,6 +939,122 @@ where
         }
     }
 
+    /// Offer a fallback-session proposal as a text suggestion with Accept and
+    /// Dismiss buttons (issue #39). Anti-nag: one open suggestion per
+    /// conversation, a dismissed topic is never proposed again there. Nothing
+    /// opens here: the specialist session needs the Accept tap.
+    async fn offer_suggestion(
+        &self,
+        chat: ChatId,
+        session_id: &str,
+        proposal: crate::escalation::Proposal,
+    ) {
+        let (open, dismissed) = self.with(|i| {
+            let s = i.index.get(chat);
+            (
+                s.is_some_and(|s| s.suggestion.is_some()),
+                s.map(|s| s.dismissed.clone()).unwrap_or_default(),
+            )
+        });
+        let topic = proposal.topic.clone();
+        let suggestion = match crate::escalation::resolve(
+            Some(proposal),
+            &self.settings.escalation_presets,
+            open,
+            &dismissed,
+        ) {
+            Ok(s) => s,
+            Err(why) => {
+                info!(
+                    "{}",
+                    escalation_line(chat, session_id, "suppressed", &topic, None)
+                );
+                debug!("escalation suggestion not shown: {why:?}");
+                return;
+            }
+        };
+        let prompt = self.with(|i| i.suggestion_buttons.prompt_for(chat, &suggestion));
+        let Ok(message) = self.chat.send_approval(chat, &prompt).await else {
+            warn!("could not show an escalation suggestion");
+            return;
+        };
+        let saved = self.with(|i| {
+            i.index.set_suggestion(chat, Some(suggestion.clone()))?;
+            i.chats.entry(chat).or_default().suggestion = Some((suggestion.clone(), message));
+            Ok::<(), crate::sessions::IndexError>(())
+        });
+        if let Err(e) = saved {
+            warn!("cannot save the session index: {e}");
+        }
+        info!(
+            "{}",
+            escalation_line(
+                chat,
+                session_id,
+                "suggested",
+                &suggestion.topic,
+                suggestion.preset.as_deref()
+            )
+        );
+    }
+
+    /// Accept: open the specialist session under the preset's profile and
+    /// route the conversation to it. The chat stays on the fallback session
+    /// until the tap: this is the only path that opens a specialist session.
+    async fn accept_suggestion(&self, chat: ChatId, suggestion: Suggestion) {
+        let profile = suggestion.preset.clone().or_else(|| {
+            // No preset: the first handle names the specialist profile.
+            suggestion.handles.first().cloned()
+        });
+        let opened = self
+            .tole
+            .create_session(profile.as_deref(), self.settings.cwd.as_deref())
+            .await;
+        match opened {
+            Ok(open) => {
+                let now = self.clock.now_ms();
+                let saved = self.with(|i| {
+                    i.index.record_new_session(chat, &open.session_id, now)?;
+                    i.index.set_suggestion(chat, None)?;
+                    i.chats.entry(chat).or_default().suggestion = None;
+                    Ok::<(), crate::sessions::IndexError>(())
+                });
+                if let Err(e) = saved {
+                    warn!("cannot save the session index: {e}");
+                }
+                self.route(
+                    chat,
+                    &open.session_id,
+                    RouteState::New,
+                    RouteReason::Escalation,
+                );
+                self.say(
+                    chat,
+                    "Escalation accepted: the specialist session is open. Send your message.",
+                )
+                .await;
+            }
+            Err(e) => self.report(chat, &Fail::Tole(e)).await,
+        }
+    }
+
+    /// Dismiss: clear the suggestion, remember the topic (never proposed
+    /// again in this conversation), log it.
+    fn dismiss_suggestion(&self, chat: ChatId, session_id: &str, topic: &str) {
+        let saved = self.with(|i| {
+            i.index.dismiss_suggestion(chat)?;
+            i.chats.entry(chat).or_default().suggestion = None;
+            Ok::<(), crate::sessions::IndexError>(())
+        });
+        if let Err(e) = saved {
+            warn!("cannot save the session index: {e}");
+        }
+        info!(
+            "{}",
+            escalation_line(chat, session_id, "dismissed", topic, None)
+        );
+    }
+
     async fn present_approval(&self, chat: ChatId, sid: &str, approval: Option<ApprovalRow>) {
         // Without a row the server says the request is already decided; an
         // unrelated pending row of the session is never shown in its place.
@@ -941,6 +1104,57 @@ where
         };
         if !self.with(|i| i.auth.is_authorized(user)) {
             return answer(None).await;
+        }
+        // Escalation buttons carry their own `e` prefix (issue #39).
+        if data.starts_with('e') {
+            let press = self.with(|i| i.suggestion_buttons.resolve(chat, data));
+            return match press {
+                SuggestionPress::Unknown => {
+                    answer(Some("This suggestion is no longer open.")).await
+                }
+                SuggestionPress::Accept => {
+                    let taken = self.with(|i| {
+                        let run = i.chats.get_mut(&chat)?;
+                        let (s, message) = run.suggestion.take()?;
+                        run.busy = true;
+                        Some((s, message, i.index.get(chat).map(|x| x.session_id.clone())))
+                    });
+                    let Some((s, message, sid)) = taken else {
+                        self.with(|i| i.chats.entry(chat).or_default().busy = false);
+                        return answer(Some("This suggestion is no longer open.")).await;
+                    };
+                    answer(Some("Accepted")).await;
+                    let sid = sid.unwrap_or_default();
+                    let _ = self
+                        .chat
+                        .finish_approval(message, "Escalation: accepted.")
+                        .await;
+                    info!(
+                        "{}",
+                        escalation_line(chat, &sid, "accepted", &s.topic, s.preset.as_deref())
+                    );
+                    self.accept_suggestion(chat, s).await;
+                    self.with(|i| i.chats.entry(chat).or_default().busy = false);
+                }
+                SuggestionPress::Dismiss => {
+                    let taken = self.with(|i| {
+                        let run = i.chats.get_mut(&chat)?;
+                        let (s, message) = run.suggestion.take()?;
+                        Some((s, message, i.index.get(chat).map(|x| x.session_id.clone())))
+                    });
+                    let Some((s, message, sid)) = taken else {
+                        return answer(Some("This suggestion is no longer open.")).await;
+                    };
+                    let sid = sid.unwrap_or_default();
+                    let _ = self
+                        .chat
+                        .finish_approval(message, "Escalation: dismissed.")
+                        .await;
+                    answer(Some("Dismissed")).await;
+                    let topic = s.topic;
+                    self.dismiss_suggestion(chat, &sid, &topic);
+                }
+            };
         }
         let now = self.clock.now_ms();
         match self.with(|i| i.buttons.resolve(chat, data, now)) {
@@ -1309,14 +1523,28 @@ where
             self.show_approval(chat, sid, &row).await;
             return true;
         }
-        let msg = match (w.last_text.take(), w.cursor) {
-            (Some(t), _) => t,
-            (None, None) => "The action was allowed and is running or done, but I could \
-                             not read its answer. Use /status."
-                .to_owned(),
-            (None, Some(_)) => "The action finished without a text answer.".to_owned(),
+        let fallback = match (w.last_text.as_ref(), w.cursor) {
+            (Some(_), _) => None,
+            (None, None) => Some(
+                "The action was allowed and is running or done, but I could \
+                 not read its answer. Use /status.",
+            ),
+            (None, Some(_)) => Some("The action finished without a text answer."),
         };
-        self.say(chat, &msg).await;
+        match fallback {
+            Some(m) => self.say(chat, m).await,
+            None => {
+                let t = w.last_text.take().unwrap_or_default();
+                let (shown, proposal) = split_reply(&t);
+                match shown.is_empty() {
+                    true => self.say(chat, &reply_text("end_turn", None)).await,
+                    false => self.say(chat, &reply_text("end_turn", Some(&shown))).await,
+                }
+                if let Some(p) = proposal {
+                    self.offer_suggestion(chat, sid, p).await;
+                }
+            }
+        }
         true
     }
 
@@ -1383,7 +1611,18 @@ where
                     Ok((at, text)) => {
                         w.cursor = Some(at);
                         match text.or_else(|| w.last_text.take()) {
-                            Some(text) => self.say(chat, &text).await,
+                            Some(text) => {
+                                let (shown, proposal) = split_reply(&text);
+                                match shown.is_empty() {
+                                    true => self.say(chat, &reply_text("end_turn", None)).await,
+                                    false => {
+                                        self.say(chat, &reply_text("end_turn", Some(&shown))).await
+                                    }
+                                }
+                                if let Some(p) = proposal {
+                                    self.offer_suggestion(chat, sid, p).await;
+                                }
+                            }
                             None => {
                                 self.say(chat, "The action finished without a text answer.")
                                     .await

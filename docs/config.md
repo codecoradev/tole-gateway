@@ -37,6 +37,14 @@ means pairing mode.
 
 `[sessions]`: `rollover_hours` (default 4, at least 1).
 
+`[escalation_presets.<name>]` (optional, see the README "Escalation
+suggestions"): the specialists the default (fallback) session may propose
+escalating to. `name` matches `[a-z0-9_-]{1,64}` (the profile name rule),
+`handles` is a list of tole handles (at least one non-blank; blanks and
+duplicates are ignored), `budget` is the estimated budget of the specialist
+session (default 0). A suggestion may only name a preset from this table;
+adding one needs no gateway code change. `--check` lists them.
+
 `[notify]` (off by default, see [notify.md](notify.md)): `enabled` (default
 false), `listen` (default `127.0.0.1:7811`; loopback unless `allow_non_loopback`
 is true), `path` (default `/tole/events`), `destination` (default `gateway`,

@@ -29,6 +29,7 @@ pub mod channel;
 pub mod config;
 pub mod discord;
 pub mod error;
+pub mod escalation;
 pub mod laya;
 pub mod notify;
 pub(crate) mod render;

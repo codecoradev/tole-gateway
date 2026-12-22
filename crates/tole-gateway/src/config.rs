@@ -6,6 +6,7 @@
 //! environment, then a token file, then the file itself. Secrets are
 //! [`Secret`] values and never appear in errors or logs.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -158,9 +159,41 @@ pub struct Config {
     /// The optional receiver for tole's signed outbound webhooks.
     #[serde(default)]
     pub notify: NotifySection,
+    /// The escalation presets the default session may offer (issue #39).
+    #[serde(default)]
+    pub escalation_presets: BTreeMap<String, EscalationPreset>,
     /// Where the gateway keeps its own state (the chat-to-session index).
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
+}
+
+/// One `[escalation_presets.<name>]` table: a specialist the default
+/// session may propose escalating to. Config data only: a suggestion may
+/// name a configured preset, never one the model invents.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EscalationPreset {
+    /// The tole handles the specialist session is addressed with.
+    #[serde(default)]
+    pub handles: Vec<String>,
+    /// Estimated budget of the specialist session, in tole's budget units.
+    #[serde(default)]
+    pub budget: u64,
+}
+
+impl EscalationPreset {
+    /// `handles` with blanks and duplicates removed.
+    #[must_use]
+    pub fn clean_handles(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for h in &self.handles {
+            let h = h.trim();
+            if !h.is_empty() && !out.contains(&h) {
+                out.push(h);
+            }
+        }
+        out
+    }
 }
 
 /// The chat platform the gateway serves.
@@ -602,6 +635,18 @@ impl Config {
             p.push("sessions.rollover_hours must be at least 1".into());
         }
         self.validate_notify(&mut p);
+        for (name, preset) in &self.escalation_presets {
+            if !valid_profile_name(name) {
+                p.push(format!(
+                    "escalation_presets.{name} must match [a-z0-9_-]{{1,64}}"
+                ));
+            }
+            if preset.clean_handles().is_empty() {
+                p.push(format!(
+                    "escalation_presets.{name}.handles must name at least one handle"
+                ));
+            }
+        }
         if p.is_empty() {
             Ok(())
         } else {
@@ -1128,6 +1173,28 @@ mod tests {
         let p = problems("[tole]\ndefault_profile = \"Bad Name\"\n");
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(p[0].contains("tole.default_profile"), "{p:?}");
+    }
+
+    #[test]
+    fn escalation_presets_parse_and_validate_their_names() {
+        assert!(cfg("").escalation_presets.is_empty());
+        let c = cfg("[escalation_presets.reviewer]\n\
+             handles = [\"@review\", \" @review \", \"\"]\nbudget = 5000\n\
+             [escalation_presets.security_audit]\nhandles = [\"@sec\"]\n");
+        c.validate().unwrap();
+        let r = &c.escalation_presets["reviewer"];
+        assert_eq!(r.handles.len(), 3);
+        assert_eq!(r.clean_handles(), vec!["@review"]);
+        assert_eq!(r.budget, 5000);
+        assert_eq!(c.escalation_presets["security_audit"].budget, 0);
+        // A preset name follows the profile name rule; a preset needs a handle.
+        let p = problems("[escalation_presets.\"Bad Name\"]\nhandles = [\"@x\"]\n");
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("escalation_presets.Bad Name"), "{p:?}");
+        let p = problems("[escalation_presets.empty]\nbudget = 1\n");
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("escalation_presets.empty.handles"), "{p:?}");
+        assert!(toml::from_str::<Config>("[escalation_presets.x]\nhandler = 1\n").is_err());
     }
 
     #[test]
