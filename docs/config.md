@@ -19,6 +19,16 @@ of these is available, it is an error.
 `https://api.telegram.org`, same URL rules), `poll_timeout_secs` (default 30,
 between 1 and 50).
 
+`channel` (top level): which chat platform runs, `telegram` (the default) or
+`discord`. One channel runs at a time.
+
+`[discord]`: used when `channel = "discord"`. `bot_token`, `bot_token_file`
+(env var `TOLE_GATEWAY_DISCORD_TOKEN`), `api_base` (default
+`https://discord.com/api/v10`, same URL rules). Slice 1 covers the text flow:
+direct messages from allowlisted (or paired) users become prompts, replies and
+the typing indicator come back over the same DM channel; approvals arrive with
+slice 2.
+
 `[auth]`: `allowed_user_ids` (default empty, positive integers),
 `pairing_ttl_secs` (default 600, at least 30). An empty allowlist is valid and
 means pairing mode.
@@ -43,6 +53,7 @@ Validation reports all problems in a single error, one per line.
 | `TOLE_SERVE_BASIC_USER` | `tole.basic_user` |
 | `TOLE_SERVE_BASIC_PASSWORD` | `tole.basic_password` |
 | `TOLE_GATEWAY_BOT_TOKEN` | `telegram.bot_token_file`, `telegram.bot_token` |
+| `TOLE_GATEWAY_DISCORD_TOKEN` | `discord.bot_token_file`, `discord.bot_token` |
 | `TOLE_GATEWAY_WEBHOOK_KEY` | `notify.hmac_key_file` (the webhook signing key; never an inline value) |
 | `XDG_STATE_HOME`, `HOME` | default for `state_dir` |
 

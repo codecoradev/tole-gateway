@@ -27,6 +27,7 @@ pub mod approvals;
 pub mod auth;
 pub mod channel;
 pub mod config;
+pub mod discord;
 pub mod error;
 pub mod laya;
 pub mod notify;

@@ -1,7 +1,9 @@
 # tole-gateway design
 
 Status: the Telegram path (G2 and G3) is implemented and tested against fakes;
-not yet run against the real Telegram service. This file records decisions and
+not yet run against the real Telegram service. The Discord adapter's text
+flow (issue #32 slice 1) is implemented against fakes; buttons and the
+interaction path are slice 2. This file records decisions and
 the roadmap; update it in the same PR that changes either.
 
 ## 1. What it is
@@ -102,7 +104,7 @@ the binary.
 | G1 | Repository bootstrap: workspace skeleton, CI and governance checks, docs. | done |
 | G2 | Telegram adapter: long polling, allowlist and pairing, one chat = one session, `/new`, 4-hour rollover. | implemented, tested against fakes; live Telegram check pending |
 | G3 | Approvals from chat: inline buttons, denial on timeout, polling fallback. | implemented, tested against fakes |
-| G4 | Cron results and notifications through the signed webhook delivery target; second channel (Discord) and the adapter seam extraction. | webhook receiver for approval and `turn_finished` events implemented, tested against fakes and against a real `tole serve` with a `[webhook_out]` destination ([e2e.md](e2e.md)); cron results, Discord and the seam extraction planned |
+| G4 | Cron results and notifications through the signed webhook delivery target; second channel (Discord) and the adapter seam extraction. | webhook receiver for approval and `turn_finished` events implemented, tested against fakes and against a real `tole serve` with a `[webhook_out]` destination ([e2e.md](e2e.md)); Discord adapter slice 1 (gateway-ws text flow) implemented against fakes (#32); cron results, approval buttons and the seam extraction planned |
 | G5 | Web dashboard. | later |
 
 ## Known limitations
