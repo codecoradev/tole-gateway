@@ -322,20 +322,36 @@ async fn every_routing_decision_logs_one_route_line() {
     let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
     r.app.handle(msg(OWNER, OWNER, "one")).await;
     r.app.handle(msg(OWNER, OWNER, "two")).await;
-    let got = lines.lock().unwrap().clone();
-    let routes: Vec<_> = got.iter().filter(|l| l.starts_with("route: ")).collect();
-    assert_eq!(routes.len(), 2, "{got:?}");
+    // The route events are emitted from the session plumbing that may finish
+    // a tick after handle() returns, and set_default is thread-scoped; poll
+    // briefly instead of asserting on one snapshot (the CI runner once read
+    // zero lines).
+    let mut routes: Vec<String> = Vec::new();
+    for _ in 0..200 {
+        let got = lines.lock().unwrap().clone();
+        routes = got
+            .iter()
+            .filter(|l| l.starts_with("route: "))
+            .cloned()
+            .collect();
+        if routes.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(routes.len(), 2, "{routes:?}");
     assert!(routes[0].contains("state=new reason=first"), "{routes:?}");
     assert!(
         routes[1].contains("state=resumed reason=first"),
         "{routes:?}"
     );
-    for l in routes {
+    for l in &routes {
         assert!(
             l.contains("fallback=true profile=someone") && l.contains("session=srv-1"),
             "{l:?}"
         );
     }
+    let got = lines.lock().unwrap().clone();
     assert!(!got.iter().any(|l| l.contains("new session")), "{got:?}");
 }
 
