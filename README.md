@@ -117,6 +117,28 @@ that tap, and dismissing is free.
   (`handles`, `budget`): a suggestion can only name a configured preset, never
   one the model invents. `tole-gateway --check` lists them.
 
+## Mention routing
+
+A message that starts with `@handle` routes to that persona's own session
+instead of the chat's fallback session (issue #41, tole#969 part 1):
+
+- Resolution order: an explicit `[gateway.mentions]` entry
+  (`handle = "profile-name"`) wins; otherwise the handle itself is the
+  profile name (identity mapping — adding a profile to tole's config makes
+  `@thatname` routable with no gateway change); when serve refuses the
+  profile, the gateway falls back to the configured fallback profile and
+  says so in the reply — an unknown handle never silently becomes a generic
+  session.
+- The persona session is durable: one session per (chat, handle), not
+  subject to the 4-hour idle rollover, so the persona accumulates memory
+  across mentions. If serve no longer knows the stored session, a fresh one
+  is opened under the same handle.
+- Approvals from a persona session surface in the same chat, through the
+  existing approval flow.
+- The route line carries `mention=<handle>` and `reason=mention` whenever a
+  message routes by mention. `tole-gateway --check` lists the mentionable
+  handles and the profiles they resolve to.
+
 ## Security model
 
 - Allowlist or pairing only; messages from anyone else are dropped silently.

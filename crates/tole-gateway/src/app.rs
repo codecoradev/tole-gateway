@@ -34,8 +34,9 @@ use crate::config::{Config, EscalationPreset};
 use crate::error::{ChatError, ToleError};
 use crate::escalation::{split_reply, Suggestion, SuggestionButtons, SuggestionPress};
 use crate::laya::{prompt_prefix_sha256, GuardVerdict, LayaGuard};
+use crate::mentions::{self, Resolved};
 use crate::notify::{NotifyHub, TurnCode, TurnFinished, TurnStatus};
-use crate::sessions::{can_force_new, plan, Clock, NewReason, Plan, SessionIndex};
+use crate::sessions::{can_force_new, plan, plan_persona, Clock, NewReason, Plan, SessionIndex};
 use crate::tole_client::ToleApi;
 use crate::types::{ApprovalRow, ApprovalStatus, Decision, PromptOutcome};
 
@@ -77,6 +78,10 @@ pub struct AppSettings {
     /// The escalation presets a fallback-session suggestion may name (issue
     /// #39). Empty: no suggestion is ever shown.
     pub escalation_presets: BTreeMap<String, EscalationPreset>,
+    /// Mentionable handles and the profile each routes to
+    /// (`[gateway.mentions]`, issue #41). Empty: every `@handle` resolves by
+    /// identity.
+    pub mentions: BTreeMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -93,6 +98,7 @@ impl Default for AppSettings {
             sweep_interval: Duration::from_secs(30),
             pairing_ttl: Duration::from_secs(600),
             escalation_presets: BTreeMap::new(),
+            mentions: BTreeMap::new(),
         }
     }
 }
@@ -107,6 +113,7 @@ impl AppSettings {
             rollover: Duration::from_secs(cfg.sessions.rollover_hours.saturating_mul(3600)),
             pairing_ttl: Duration::from_secs(cfg.auth.pairing_ttl_secs),
             escalation_presets: cfg.escalation_presets.clone(),
+            mentions: cfg.gateway.mentions.clone(),
             ..Self::default()
         }
     }
@@ -145,6 +152,8 @@ enum RouteReason {
     /// An escalation suggestion was accepted and a specialist session
     /// opened (issue #39).
     Escalation,
+    /// A leading `@handle` routed the message to a persona session (#41).
+    Mention,
 }
 
 impl RouteReason {
@@ -155,6 +164,7 @@ impl RouteReason {
             RouteReason::Rollover => "rollover",
             RouteReason::Fallback => "fallback",
             RouteReason::Escalation => "escalation",
+            RouteReason::Mention => "mention",
         }
     }
 }
@@ -180,7 +190,7 @@ fn escalation_line(
 }
 
 /// The transparency line for one session-routing decision. Pure; the app
-/// logs it at INFO.
+/// logs it at INFO. A mention appends ` mention=<handle>` (issue #41).
 fn route_line(
     chat: ChatId,
     id: &str,
@@ -188,15 +198,17 @@ fn route_line(
     reason: RouteReason,
     fallback: bool,
     profile: Option<&str>,
+    mention: Option<&str>,
 ) -> String {
     format!(
-        "route: chat={} session={} state={} reason={} fallback={} profile={}",
+        "route: chat={} session={} state={} reason={} fallback={} profile={}{}",
         chat.0,
         id,
         state.as_str(),
         reason.as_str(),
         fallback,
-        profile.unwrap_or("tole-default")
+        profile.unwrap_or("tole-default"),
+        mention.map(|h| format!(" mention={h}")).unwrap_or_default()
     )
 }
 
@@ -216,6 +228,9 @@ struct ChatRun {
     pending: Option<Pending>,
     /// The message carrying the chat's open suggestion buttons (issue #39).
     suggestion: Option<(Suggestion, MessageRef)>,
+    /// The notice line owed to the chat when the running turn fell back from
+    /// an unknown handle (issue #41); said once with the answer, then cleared.
+    fallback_notice: Option<String>,
 }
 
 struct Inner<K: Clock, S: PairingCodeSource> {
@@ -752,11 +767,25 @@ where
     }
 
     async fn run_message(&self, chat: ChatId, text: &str) {
-        let session_id = match self.ensure_session(chat).await {
-            Ok(id) => id,
-            Err(f) => return self.report(chat, &f).await,
+        let mention = mentions::parse(text);
+        let (session_id, profile, persona) = match &mention {
+            Some(m) => match self.ensure_persona(chat, &m.handle).await {
+                Ok(r) => r,
+                Err(f) => return self.report(chat, &f).await,
+            },
+            None => match self.ensure_session(chat).await {
+                Ok(id) => (id, self.settings.resolve_profile().map(str::to_owned), None),
+                Err(f) => return self.report(chat, &f).await,
+            },
         };
-        let prompt = self.prompt_with_recovery(chat, &session_id, text);
+        let body = mention.as_ref().map_or(text, |m| m.rest.as_str());
+        let prompt = self.prompt_with_recovery(
+            chat,
+            &session_id,
+            body,
+            profile.as_deref(),
+            persona.as_deref(),
+        );
         tokio::pin!(prompt);
         let mut tick = tokio::time::interval(self.settings.typing_interval);
         let result = loop {
@@ -774,6 +803,15 @@ where
             Ok((sid, PromptOutcome::Reply { stop_reason, text })) => {
                 debug!("turn on {sid} ended: {stop_reason}");
                 let (shown, proposal) = split_reply(text.as_deref().unwrap_or(""));
+                // A handle that fell back says so above the answer (#41).
+                let notice = self.with(|i| {
+                    i.chats
+                        .get_mut(&chat)
+                        .and_then(|r| r.fallback_notice.take())
+                });
+                if let Some(line) = notice {
+                    self.say(chat, &line).await;
+                }
                 match shown.is_empty() {
                     true => {
                         self.say(chat, &reply_text(&stop_reason, None)).await;
@@ -806,9 +844,163 @@ where
                 state,
                 reason,
                 self.settings.profile.is_none(),
-                self.settings.resolve_profile()
+                self.settings.resolve_profile(),
+                None
             )
         );
+    }
+
+    /// The route line of a mention-routed decision (issue #41): one line in
+    /// the kept format with `reason=mention`, the resolved profile and the
+    /// handle appended.
+    fn route_mention(
+        &self,
+        chat: ChatId,
+        id: &str,
+        state: RouteState,
+        resolved: &Resolved,
+        handle: &str,
+    ) {
+        info!(
+            "{}",
+            route_line(
+                chat,
+                id,
+                state,
+                RouteReason::Mention,
+                resolved.profile().is_none(),
+                resolved.profile(),
+                Some(handle)
+            )
+        );
+    }
+
+    /// The durable persona session for `(chat, handle)` (issue #41): the one
+    /// the index remembers, or a new one under the resolved profile. The
+    /// resolution order is tole #969's: explicit entry, identity, then the
+    /// fallback profile with a notice line owed to the chat. Returns the
+    /// session id, its profile (for a reopen) and the handle.
+    async fn ensure_persona(
+        &self,
+        chat: ChatId,
+        handle: &str,
+    ) -> Result<(String, Option<String>, Option<String>), Fail> {
+        let now = self.clock.now_ms();
+        let (planned, existing, resolved) = self.with(|i| {
+            let existing = i.index.persona(chat, handle);
+            let resolved = mentions::resolve(
+                handle,
+                &self.settings.mentions,
+                self.settings.resolve_profile(),
+            );
+            (
+                plan_persona(existing),
+                existing.map(|p| (p.session_id.clone(), p.profile.clone())),
+                resolved,
+            )
+        });
+        if let Some(line) = resolved.notice() {
+            self.with(|i| i.chats.entry(chat).or_default().fallback_notice = Some(line.to_owned()));
+        }
+        match (planned, existing) {
+            (Plan::Reuse, Some((id, profile))) => {
+                let saved = self.with(|i| i.index.touch_persona(chat, handle, now));
+                if let Err(e) = saved {
+                    warn!("cannot save the session index: {e}");
+                    return Err(Fail::State);
+                }
+                let resolved = match profile {
+                    Some(ref p) if matches!(resolved, Resolved::Identity { .. }) => {
+                        Resolved::Identity { profile: p.clone() }
+                    }
+                    _ => resolved,
+                };
+                self.route_mention(chat, &id, RouteState::Resumed, &resolved, handle);
+                Ok((id, profile, Some(handle.to_owned())))
+            }
+            _ => {
+                let opened = self
+                    .tole
+                    .create_session(resolved.profile(), self.settings.cwd.as_deref())
+                    .await;
+                let open = match opened {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return self
+                            .fallback_from_missing_profile(chat, handle, &resolved, e)
+                            .await
+                    }
+                };
+                let id = open.session_id;
+                let saved = self.with(|i| {
+                    i.index
+                        .record_persona(chat, handle, &id, resolved.profile(), now)
+                });
+                if let Err(e) = saved {
+                    warn!("cannot save the session index: {e}");
+                    return Err(Fail::State);
+                }
+                self.route_mention(chat, &id, RouteState::New, &resolved, handle);
+                Ok((
+                    id,
+                    resolved.profile().map(str::to_owned),
+                    Some(handle.to_owned()),
+                ))
+            }
+        }
+    }
+
+    /// The serve-side open failed under an identity profile: that profile does
+    /// not exist. Report it in the chat (audit) and fall back to the chat's
+    /// fallback profile with the notice line (#41). Any other failure is
+    /// reported as usual.
+    async fn fallback_from_missing_profile(
+        &self,
+        chat: ChatId,
+        handle: &str,
+        resolved: &Resolved,
+        e: ToleError,
+    ) -> Result<(String, Option<String>, Option<String>), Fail> {
+        let missing = matches!(resolved, Resolved::Identity { .. })
+            && matches!(
+                e,
+                ToleError::NotFound(_) | ToleError::BadRequest(_) | ToleError::Conflict(_)
+            );
+        if !missing {
+            return Err(e.into());
+        }
+        let profile = self.settings.resolve_profile().map(str::to_owned);
+        warn!(
+            "mention @{handle}: profile {} does not exist on serve ({e}); falling back to {}",
+            resolved.profile().unwrap_or("?"),
+            profile.as_deref().unwrap_or("tole-default")
+        );
+        let line = format!(
+            "I have no profile for @{handle} ({}), so this went to the fallback profile ({}).",
+            cap(&e.to_string(), 80),
+            profile.as_deref().unwrap_or("tole-default")
+        );
+        self.with(|i| i.chats.entry(chat).or_default().fallback_notice = Some(line));
+        let fallback = Resolved::Fallback {
+            profile: profile.clone(),
+            notice: String::new(),
+        };
+        let open = self
+            .tole
+            .create_session(profile.as_deref(), self.settings.cwd.as_deref())
+            .await?;
+        let now = self.clock.now_ms();
+        let id = open.session_id;
+        let saved = self.with(|i| {
+            i.index
+                .record_persona(chat, handle, &id, profile.as_deref(), now)
+        });
+        if let Err(e) = saved {
+            warn!("cannot save the session index: {e}");
+            return Err(Fail::State);
+        }
+        self.route_mention(chat, &id, RouteState::New, &fallback, handle);
+        Ok((id, profile, Some(handle.to_owned())))
     }
 
     /// The session for this chat: reuse it, or open a new one when the rollover
@@ -878,6 +1070,8 @@ where
         chat: ChatId,
         session_id: &str,
         text: &str,
+        profile: Option<&str>,
+        persona: Option<&str>,
     ) -> Result<(String, PromptOutcome), Fail> {
         if let Some(guard) = &self.laya {
             match guard.classify(text).await {
@@ -909,11 +1103,7 @@ where
             Err(e) if is_unknown_session(&e) => {
                 let sid = match self
                     .tole
-                    .resume_session(
-                        session_id,
-                        self.settings.resolve_profile(),
-                        self.settings.cwd.as_deref(),
-                    )
+                    .resume_session(session_id, profile, self.settings.cwd.as_deref())
                     .await
                 {
                     Ok(open) => open.session_id,
@@ -924,7 +1114,27 @@ where
                              is not carried over.",
                         )
                         .await;
-                        self.open_new(chat, RouteReason::Fallback).await?
+                        match persona {
+                            None => self.open_new(chat, RouteReason::Fallback).await?,
+                            Some(handle) => {
+                                // A persona keeps its handle: the new session is
+                                // recorded under it (issue #41).
+                                let open = self
+                                    .tole
+                                    .create_session(profile, self.settings.cwd.as_deref())
+                                    .await?;
+                                let now = self.clock.now_ms();
+                                let id = open.session_id;
+                                let saved = self.with(|i| {
+                                    i.index.record_persona(chat, handle, &id, profile, now)
+                                });
+                                if let Err(e) = saved {
+                                    warn!("cannot save the session index: {e}");
+                                    return Err(Fail::State);
+                                }
+                                id
+                            }
+                        }
                     }
                     Err(e) => return Err(e.into()),
                 };
@@ -1786,7 +1996,7 @@ mod tests {
     #[test]
     fn route_line_names_state_reason_and_the_resolved_profile() {
         let l = |state, reason, fallback, profile| {
-            route_line(ChatId(7), "s-1", state, reason, fallback, profile)
+            route_line(ChatId(7), "s-1", state, reason, fallback, profile, None)
         };
         assert_eq!(
             l(RouteState::New, RouteReason::First, true, None),
@@ -1818,6 +2028,23 @@ mod tests {
         ] {
             assert!(l(RouteState::New, r, true, None).contains(&format!("reason={word} ")));
         }
+    }
+
+    #[test]
+    fn a_mention_route_line_appends_the_handle() {
+        assert_eq!(
+            route_line(
+                ChatId(7),
+                "s-2",
+                RouteState::New,
+                RouteReason::Mention,
+                false,
+                Some("market-research"),
+                Some("market-research")
+            ),
+            "route: chat=7 session=s-2 state=new reason=mention fallback=false \
+             profile=market-research mention=market-research"
+        );
     }
 
     #[test]

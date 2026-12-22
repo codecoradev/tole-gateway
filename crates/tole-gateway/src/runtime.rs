@@ -26,6 +26,9 @@ pub struct CheckReport {
     pub tole_reachable: bool,
     /// The profile a chat session opens under, or `None` for tole's default.
     pub effective_profile: Option<String>,
+    /// The mentionable handles with their resolved profile, sorted by handle
+    /// (issue #41): `(handle, profile)`.
+    pub mentions: Vec<(String, String)>,
     /// The configured escalation presets, sorted by name (issue #39).
     pub escalation_presets: Vec<String>,
 }
@@ -35,6 +38,24 @@ impl CheckReport {
     pub fn effective_profile_name(&self) -> &str {
         self.effective_profile.as_deref().unwrap_or("tole-default")
     }
+
+    /// `handle -> profile` lines for the doctor.
+    pub fn mention_lines(&self) -> Vec<String> {
+        self.mentions
+            .iter()
+            .map(|(h, p)| format!("{h} -> {p}"))
+            .collect()
+    }
+}
+
+/// The mentionable handles of the configuration: the `[gateway.mentions]`
+/// entries (sorted by handle) and the profile each resolves to.
+fn mention_list(cfg: &Config) -> Vec<(String, String)> {
+    cfg.gateway
+        .mentions
+        .iter()
+        .map(|(h, p)| (h.clone(), p.clone()))
+        .collect()
 }
 
 /// Load and validate the configuration, resolve every credential, and probe
@@ -91,6 +112,7 @@ pub async fn run_gateway(
         return Ok(CheckReport {
             tole_reachable,
             effective_profile: cfg.session_profile().map(str::to_owned),
+            mentions: mention_list(&cfg),
             escalation_presets: cfg.escalation_presets.keys().cloned().collect(),
         });
     }
@@ -246,6 +268,7 @@ where
     Ok(CheckReport {
         tole_reachable,
         effective_profile: cfg.session_profile().map(str::to_owned),
+        mentions: mention_list(cfg),
         escalation_presets: cfg.escalation_presets.keys().cloned().collect(),
     })
 }
@@ -281,14 +304,18 @@ mod tests {
         let explicit = CheckReport {
             tole_reachable: true,
             effective_profile: Some("someone".into()),
+            mentions: vec![("bob".into(), "robert".into())],
             escalation_presets: vec!["reviewer".into()],
         };
         assert_eq!(explicit.effective_profile_name(), "someone");
         let own = CheckReport {
             tole_reachable: false,
             effective_profile: None,
+            mentions: Vec::new(),
             escalation_presets: Vec::new(),
         };
         assert_eq!(own.effective_profile_name(), "tole-default");
+        assert_eq!(explicit.mention_lines(), vec!["bob -> robert".to_string()]);
+        assert!(own.mention_lines().is_empty());
     }
 }

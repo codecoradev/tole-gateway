@@ -165,6 +165,20 @@ pub struct Config {
     /// Where the gateway keeps its own state (the chat-to-session index).
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
+    /// The `[gateway]` table: gateway-wide routing options.
+    #[serde(default)]
+    pub gateway: GatewaySection,
+}
+
+/// The `[gateway]` table.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewaySection {
+    /// Mentionable handles and the profile each one routes to (issue #41):
+    /// `handle = "profile-name"`. A message starting with `@handle` opens (or
+    /// resumes) that persona's own session in the chat.
+    #[serde(default)]
+    pub mentions: BTreeMap<String, String>,
 }
 
 /// One `[escalation_presets.<name>]` table: a specialist the default
@@ -635,6 +649,18 @@ impl Config {
             p.push("sessions.rollover_hours must be at least 1".into());
         }
         self.validate_notify(&mut p);
+        for (handle, profile) in &self.gateway.mentions {
+            if !valid_profile_name(handle) {
+                p.push(format!(
+                    "gateway.mentions: handle {handle:?} must match [a-z0-9_-]{{1,64}}"
+                ));
+            }
+            if !valid_profile_name(profile) {
+                p.push(format!(
+                    "gateway.mentions.{handle}: profile {profile:?} must match [a-z0-9_-]{{1,64}}"
+                ));
+            }
+        }
         for (name, preset) in &self.escalation_presets {
             if !valid_profile_name(name) {
                 p.push(format!(
@@ -1195,6 +1221,34 @@ mod tests {
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(p[0].contains("escalation_presets.empty.handles"), "{p:?}");
         assert!(toml::from_str::<Config>("[escalation_presets.x]\nhandler = 1\n").is_err());
+    }
+    #[test]
+    fn mention_handles_parse_and_follow_the_profile_name_rule() {
+        assert!(cfg("").gateway.mentions.is_empty());
+        let c = cfg(
+            "[gateway.mentions]\nmarket-research = \"market-research\"\nreviewer = \"review\"\n",
+        );
+        c.validate().unwrap();
+        assert_eq!(c.gateway.mentions["market-research"], "market-research");
+        assert_eq!(c.gateway.mentions["reviewer"], "review");
+        // The handle and the profile follow the profile name rule, each
+        // reported on its own line.
+        let p = problems("[gateway.mentions]\n\"Bad Name\" = \"ok\"\n");
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].contains("Bad Name") && p[0].contains("handle"),
+            "{p:?}"
+        );
+        let p = problems("[gateway.mentions]\nok = \"Bad Name\"\n");
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].contains("gateway.mentions.ok") && p[0].contains("profile"),
+            "{p:?}"
+        );
+        let p = problems("[gateway.mentions]\n\"Bad\" = \"Worse\"\n");
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(toml::from_str::<Config>("[gateway.mentions]\nx = 1\n").is_err());
+        assert!(toml::from_str::<Config>("[gateway]\nother = 1\n").is_err());
     }
 
     #[test]
