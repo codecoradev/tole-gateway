@@ -12,9 +12,14 @@
 //! - Text is plain, no markdown: tool output would break escape-based
 //!   rendering (the same reasoning as the Telegram side). Messages split on
 //!   the 2000 character limit at line or word boundaries.
-//! - Slice 1 covers the text flow: DM messages in, text and typing out.
-//!   `send_approval`, `finish_approval` and `answer_callback` are slice 2
-//!   (Discord buttons/interactions) and return an explicit error.
+//! - Slice 2 covers approvals: a prompt is one message with an Approve /
+//!   Deny button row whose custom ids are the button data of the app (the
+//!   same opaque tokens as on Telegram). A press arrives as an
+//!   `INTERACTION_CREATE`, is acknowledged with a type-6 REST callback
+//!   (`DEFERRED_UPDATE_MESSAGE`) at once, and reaches the app as a
+//!   callback. `finish_approval` edits the prompt message (buttons
+//!   stripped); `answer_callback` edits the message with the ack text
+//!   because Discord has no callback-answer API.
 //! - Errors are fixed strings: no request body, no header, no transport text
 //!   ever reaches a log line or an error message.
 
@@ -23,9 +28,11 @@ mod gateway;
 mod model;
 mod render;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
 
 use crate::channel::{ApprovalPrompt, ChatId, ChatPort, ChatSource, Inbound, MessageRef};
@@ -53,7 +60,16 @@ pub struct DiscordAdapter {
     /// The gateway task writes here; [`ChatSource::next`] reads. A mutex
     /// because the receiver needs mutable access and clones share it.
     queue: Arc<Mutex<mpsc::Receiver<Inbound>>>,
+    /// Approval prompts sent and not yet finished: the app's button data
+    /// (the custom id of the pressed button) to the message carrying it.
+    /// The gateway never caches an approval decision, only the message to
+    /// edit, so the acknowledgement of an unknown press can find nothing
+    /// and is simply dropped.
+    approvals: Arc<Mutex<HashMap<String, MessageRef>>>,
 }
+
+/// Discord's cap on a button `custom_id`, in bytes.
+const MAX_CUSTOM_ID: usize = 100;
 
 // Hand-written so nothing that could hold the token is ever printed.
 impl std::fmt::Debug for DiscordAdapter {
@@ -91,11 +107,12 @@ impl DiscordAdapter {
                     }
                 },
             };
-            gateway::run_session(config.bot_token, url, tx).await;
+            gateway::run_session(config.bot_token, url, tx, ws_api).await;
         });
         Ok(Self {
             api,
             queue: Arc::new(Mutex::new(rx)),
+            approvals: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -146,33 +163,115 @@ impl ChatPort for DiscordAdapter {
         self.send_parts(chat, text).await
     }
 
+    /// One message with the prompt text and one Approve/Deny button row.
+    /// The custom id IS the app's button data (the same opaque token
+    /// Telegram would carry), so the app resolves the press through its own
+    /// table; the adapter never learns the approval id.
     async fn send_approval(
         &self,
-        _chat: ChatId,
-        _prompt: &ApprovalPrompt,
+        chat: ChatId,
+        prompt: &ApprovalPrompt,
     ) -> Result<MessageRef, ChatError> {
-        Err(ChatError::Api(
-            "discord approvals arrive with issue #32 slice 2".into(),
-        ))
+        let body = approval_body(&prompt.text, &prompt.buttons)?;
+        let message_id = self.api.post_message_body(chat.0, &body).await?;
+        let message = MessageRef { chat, message_id };
+        // Remember which message carries each button data, so a press can
+        // be acknowledged on that message (Discord has no callback answer).
+        let mut approvals = self.approvals.lock().await;
+        for row in &prompt.buttons {
+            for b in row {
+                approvals.insert(b.data.clone(), message);
+            }
+        }
+        Ok(message)
     }
 
-    async fn finish_approval(&self, _message: MessageRef, _text: &str) -> Result<(), ChatError> {
-        Err(ChatError::Api(
-            "discord approvals arrive with issue #32 slice 2".into(),
-        ))
+    /// Edits the approval message in place and removes its buttons. The
+    /// edit is ONE message (like Telegram): text over the limit is cut at a
+    /// char boundary and ends with an ellipsis.
+    async fn finish_approval(&self, message: MessageRef, text: &str) -> Result<(), ChatError> {
+        let text = if text.trim().is_empty() {
+            "(empty message)".to_string()
+        } else {
+            render::truncate_one(text)
+        };
+        self.api
+            .edit_message(
+                message.chat.0,
+                message.message_id,
+                &json!({ "content": text, "components": [] }),
+            )
+            .await?;
+        // The prompt is closed: a late press of its buttons has nothing to
+        // acknowledge and is dropped by the app anyway.
+        self.approvals.lock().await.retain(|_, m| *m != message);
+        Ok(())
     }
 
     async fn typing(&self, chat: ChatId) -> Result<(), ChatError> {
         self.api.typing(chat.0).await
     }
 
+    /// Discord has no callback-answer API: the type-6 ack already went out
+    /// when the press arrived (see the gateway task), so the notice is
+    /// shown by editing the message that carries the button. A press on an
+    /// unknown or expired button finds no message and is ignored, not an
+    /// error (the app has already told the user).
     async fn answer_callback(
         &self,
-        _callback_id: &str,
-        _text: Option<&str>,
+        callback_id: &str,
+        text: Option<&str>,
     ) -> Result<(), ChatError> {
-        Err(ChatError::Api(
-            "discord approvals arrive with issue #32 slice 2".into(),
-        ))
+        let Some(text) = text else { return Ok(()) };
+        let message = self.approvals.lock().await.get(callback_id).copied();
+        let Some(message) = message else {
+            return Ok(());
+        };
+        self.api
+            .edit_message(
+                message.chat.0,
+                message.message_id,
+                &json!({ "content": render::truncate_one(text) }),
+            )
+            .await
     }
+}
+
+/// The message body of an approval prompt: text plus one action row per
+/// prompt row. Discord caps a `custom_id` at [`MAX_CUSTOM_ID`] bytes; the
+/// adapter rejects longer data instead of truncating it (mirrors Telegram's
+/// 64-byte rule).
+fn approval_body(text: &str, rows: &[Vec<crate::channel::Button>]) -> Result<Value, ChatError> {
+    if rows.iter().all(Vec::is_empty) {
+        return Err(ChatError::Api(
+            "an approval prompt needs at least one button".into(),
+        ));
+    }
+    let mut components = Vec::new();
+    for row in rows {
+        let mut out = Vec::new();
+        for b in row {
+            if b.data.is_empty() || b.data.len() > MAX_CUSTOM_ID {
+                return Err(ChatError::Api(format!(
+                    "button data must be 1 to {MAX_CUSTOM_ID} bytes, got {}",
+                    b.data.len()
+                )));
+            }
+            // Green for the allow button, red for deny: the colour follows
+            // the label the app gives (Allow / Deny).
+            let style = if b.label.eq_ignore_ascii_case("allow") {
+                3
+            } else {
+                4
+            };
+            out.push(json!({
+                "type": 2, "style": style, "label": b.label, "custom_id": b.data,
+            }));
+        }
+        components.push(json!({ "type": 1, "components": out }));
+    }
+    Ok(json!({
+        "content": render::truncate_one(text),
+        "components": components,
+    }))
 }

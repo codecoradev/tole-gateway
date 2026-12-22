@@ -4,7 +4,8 @@
 //! the adapter needs (Hello, Dispatch, Heartbeat, HeartbeatAck, Reconnect,
 //! InvalidSession) to small typed values, and normalizes the two dispatch
 //! events slice 1 handles (`READY` and `MESSAGE_CREATE`) into the
-//! platform-neutral [`Inbound`] values of the channel seam. Everything else
+//! platform-neutral [`Inbound`] values of the channel seam (slice 2 adds
+//! `INTERACTION_CREATE` button presses, shaped as callbacks). Everything else
 //! is reported as "ignored".
 
 use serde_json::Value;
@@ -86,15 +87,19 @@ impl Frame {
     }
 }
 
-/// Build the identify payload. Intents cover direct messages only: the
-/// gateway is a single-user DM client and slice 1 handles no buttons (the
-/// interaction intent arrives with slice 2).
+/// The gateway intents the adapter asks for: DM dispatches (`DIRECT_MESSAGES`,
+/// bit 12) and message content (`MESSAGE_CONTENT`, bit 15, a granted
+/// privilege). Button presses in DMs need no intent bit.
+pub(crate) const INTENTS: u64 = (1 << 12) | (1 << 15);
+
+/// Build the identify payload. Intents cover direct messages and their
+/// content; see [`INTENTS`].
 pub(crate) fn identify(token: &str) -> Value {
     serde_json::json!({
         "op": op::IDENTIFY,
         "d": {
             "token": token,
-            "intents": (1 << 15), // DIRECT_MESSAGES
+            "intents": INTENTS,
             "properties": {
                 "os": "linux",
                 "browser": "tole-gateway",
@@ -134,8 +139,18 @@ pub(crate) enum Event {
     },
     /// A DM text message from a user.
     Message(Inbound),
+    /// A press of one of our buttons (`INTERACTION_CREATE`, type 3). The
+    /// type-6 callback must go out over REST within 3 s of the press.
+    Interaction {
+        /// The press, shaped like a Telegram callback query.
+        inbound: Inbound,
+        /// The interaction id (also the `callback_id` of `inbound`).
+        interaction_id: String,
+        /// The interaction token for the REST callback.
+        token: String,
+    },
     /// Anything the adapter does not handle (guild messages, bots, other
-    /// events, slice-2 interactions).
+    /// events).
     Ignored(&'static str),
 }
 
@@ -151,10 +166,54 @@ pub(crate) fn normalize_event(event: &str, data: &Value) -> Event {
             Event::Ready { session_id }
         }
         "MESSAGE_CREATE" => normalize_message(data),
-        // Slice 2 handles buttons as interactions; until then they are
-        // explicitly ignored (never misread as messages).
-        "INTERACTION_CREATE" => Event::Ignored("interaction (slice 2)"),
+        "INTERACTION_CREATE" => normalize_interaction(data),
         _ => Event::Ignored("event not handled"),
+    }
+}
+
+/// Normalize one `INTERACTION_CREATE`. Only component presses (type 3) in
+/// DMs are ours; the custom id is the button data of the prompt, passed to
+/// the app verbatim like a Telegram `callback_data`.
+fn normalize_interaction(data: &Value) -> Event {
+    if data.pointer("/type").and_then(Value::as_u64) != Some(3) {
+        return Event::Ignored("interaction is not a button press");
+    }
+    if data.get("guild_id").and_then(Value::as_str).is_some() {
+        return Event::Ignored("guild interaction");
+    }
+    let read = |p: &str| data.pointer(p).and_then(Value::as_str).map(str::to_string);
+    let Some(id) = read("/id").filter(|s| !s.is_empty()) else {
+        return Event::Ignored("interaction has no id");
+    };
+    let Some(token) = read("/token").filter(|s| !s.is_empty()) else {
+        return Event::Ignored("interaction has no token");
+    };
+    let Some(custom_id) = read("/data/custom_id").filter(|s| !s.is_empty()) else {
+        return Event::Ignored("interaction has no custom id");
+    };
+    let channel_id = snowflake(data.pointer("/message/channel_id")).unwrap_or(0);
+    let message_id = snowflake(data.pointer("/message/id")).unwrap_or(0);
+    if channel_id == 0 || message_id == 0 {
+        return Event::Ignored("interaction has no message");
+    }
+    // DM interactions carry `user`; guild ones nest it under `member`.
+    let user_id = snowflake(data.pointer("/user/id"))
+        .or_else(|| snowflake(data.pointer("/member/user/id")))
+        .unwrap_or(0);
+    if user_id == 0 {
+        return Event::Ignored("interaction has no user");
+    }
+    let message = message_ref(channel_id, message_id);
+    Event::Interaction {
+        inbound: Inbound::Callback {
+            chat: message.chat,
+            user: UserId(user_id as i64),
+            callback_id: id.clone(),
+            data: custom_id,
+            message: Some(message),
+        },
+        interaction_id: id,
+        token,
     }
 }
 
@@ -344,9 +403,87 @@ mod tests {
     }
 
     #[test]
-    fn interactions_are_explicitly_deferred() {
-        let e = normalize_event("INTERACTION_CREATE", &json!({}));
-        assert!(matches!(e, Event::Ignored("interaction (slice 2)")));
+    fn button_presses_normalize_to_callbacks_with_a_type6_ack() {
+        let data = json!({
+            "id": "int-1", "token": "tok-1", "type": 3, "application_id": "9",
+            "data": {"custom_id": "a1b-2:y"},
+            "message": {"id": "456", "channel_id": "123"},
+            "user": {"id": "789"},
+        });
+        match normalize_event("INTERACTION_CREATE", &data) {
+            Event::Interaction {
+                inbound,
+                interaction_id,
+                token,
+            } => {
+                assert_eq!(
+                    inbound,
+                    Inbound::Callback {
+                        chat: ChatId(123),
+                        user: UserId(789),
+                        callback_id: "int-1".into(),
+                        data: "a1b-2:y".into(),
+                        message: Some(message_ref(123, 456)),
+                    }
+                );
+                assert_eq!(interaction_id, "int-1");
+                assert_eq!(token, "tok-1");
+            }
+            other => panic!("wrong event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn other_interactions_and_broken_presses_are_ignored() {
+        let press = json!({
+            "id": "1", "token": "t", "type": 3,
+            "data": {"custom_id": "x"},
+            "message": {"id": "2", "channel_id": "3"},
+            "user": {"id": "4"},
+        });
+        let mut v = press.clone();
+        v["type"] = json!(2); // a slash command
+        assert!(matches!(
+            normalize_event("INTERACTION_CREATE", &v),
+            Event::Ignored("interaction is not a button press")
+        ));
+        v["type"] = json!(3);
+        v["guild_id"] = json!("9");
+        assert!(matches!(
+            normalize_event("INTERACTION_CREATE", &v),
+            Event::Ignored("guild interaction")
+        ));
+        v.as_object_mut().unwrap().remove("guild_id");
+        // Guild presses nest the user under `member`.
+        v.as_object_mut().unwrap().remove("user");
+        v["member"] = json!({"user": {"id": "4"}});
+        assert!(matches!(
+            normalize_event("INTERACTION_CREATE", &v),
+            Event::Interaction { .. }
+        ));
+        for p in [
+            "/id",
+            "/token",
+            "/data/custom_id",
+            "/message/id",
+            "/message/channel_id",
+        ] {
+            let mut bad = press.clone();
+            *bad.pointer_mut(p).unwrap() = Value::Null;
+            assert!(
+                matches!(
+                    normalize_event("INTERACTION_CREATE", &bad),
+                    Event::Ignored(_)
+                ),
+                "{p}"
+            );
+        }
+        let mut bad = press.clone();
+        bad.as_object_mut().unwrap().remove("user");
+        assert!(matches!(
+            normalize_event("INTERACTION_CREATE", &bad),
+            Event::Ignored("interaction has no user")
+        ));
     }
 
     #[test]

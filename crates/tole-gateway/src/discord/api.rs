@@ -135,11 +135,22 @@ impl Api {
         channel_id: i64,
         content: &str,
     ) -> Result<i64, ChatError> {
+        self.post_message_body(channel_id, &serde_json::json!({"content": content}))
+            .await
+    }
+
+    /// `POST /channels/{id}/messages` with any body (an approval prompt
+    /// carries components too); returns the message id.
+    pub(crate) async fn post_message_body(
+        &self,
+        channel_id: i64,
+        body: &Value,
+    ) -> Result<i64, ChatError> {
         let v = self
             .json(
                 reqwest::Method::POST,
                 &format!("/channels/{channel_id}/messages"),
-                Some(&serde_json::json!({"content": content})),
+                Some(body),
             )
             .await?;
         v.get("id")
@@ -147,6 +158,40 @@ impl Api {
             .and_then(|s| s.parse::<u64>().ok())
             .map(|id| id as i64)
             .ok_or_else(|| ChatError::Decode("message result has no id".into()))
+    }
+
+    /// `PATCH /channels/{id}/messages/{mid}` — edit a message; `body` is the
+    /// full patch (content and components).
+    pub(crate) async fn edit_message(
+        &self,
+        channel_id: i64,
+        message_id: i64,
+        body: &Value,
+    ) -> Result<(), ChatError> {
+        self.json(
+            reqwest::Method::PATCH,
+            &format!("/channels/{channel_id}/messages/{message_id}"),
+            Some(body),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// `POST /interactions/{id}/{token}/callback` — acknowledge a button
+    /// press with type 6 (`DEFERRED_UPDATE_MESSAGE`): the adapter edits the
+    /// message right after, which is Discord's form of the callback answer.
+    pub(crate) async fn interaction_callback(
+        &self,
+        id: &str,
+        token: &str,
+    ) -> Result<(), ChatError> {
+        self.request(
+            reqwest::Method::POST,
+            &format!("/interactions/{id}/{token}/callback"),
+            Some(&serde_json::json!({"type": 6})),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// `POST /channels/{id}/typing` — show the typing indicator.

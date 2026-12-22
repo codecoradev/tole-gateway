@@ -82,9 +82,36 @@ pub(crate) fn split_message(text: &str) -> Vec<String> {
     parts
 }
 
+/// Cut one message to [`MAX_LEN`] UTF-16 units at a character boundary,
+/// ending with an ellipsis; under the limit the text comes back unchanged.
+/// Used for single-message edits (approval prompts), never for splitting.
+pub(crate) fn truncate_one(text: &str) -> String {
+    if text.chars().map(char::len_utf16).sum::<usize>() <= MAX_LEN {
+        return text.to_string();
+    }
+    let mut units = 0;
+    let mut end = 0;
+    for (i, c) in text.char_indices() {
+        units += c.len_utf16();
+        if units > MAX_LEN - 1 {
+            break;
+        }
+        end = i + c.len_utf8();
+    }
+    format!("{}\u{2026}", &text[..end])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncate_one_keeps_short_text_and_marks_a_cut() {
+        assert_eq!(truncate_one("hello"), "hello");
+        let cut = truncate_one(&"é".repeat(MAX_LEN + 5));
+        assert!(utf16_len(&cut) <= MAX_LEN);
+        assert!(cut.ends_with('\u{2026}'));
+    }
 
     #[test]
     fn short_text_stays_one_part() {
