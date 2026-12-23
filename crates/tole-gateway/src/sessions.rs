@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::channel::ChatId;
+use crate::escalation::Suggestion;
 
 /// A source of the current time in milliseconds since the Unix epoch.
 pub trait Clock: Send + Sync {
@@ -51,6 +52,31 @@ pub struct ChatSession {
     /// When this session was recorded, ms since the Unix epoch.
     pub created_ms: u64,
     /// Time of the last message from the owner, ms since the Unix epoch.
+    pub last_owner_ms: u64,
+    /// The open escalation suggestion of this conversation, if any (issue
+    /// #39). At most one per conversation.
+    #[serde(default)]
+    pub suggestion: Option<Suggestion>,
+    /// Topics the owner dismissed in this conversation; never proposed again
+    /// here.
+    #[serde(default)]
+    pub dismissed: Vec<String>,
+    /// The persona sessions of this chat (issue #41): one durable session per
+    /// mentionable handle, keyed by handle. Never rolled over for idleness.
+    #[serde(default)]
+    pub personas: BTreeMap<String, PersonaSession>,
+}
+
+/// A persona session: the durable session one `@handle` talks to (issue #41).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonaSession {
+    /// The tole serve session id.
+    pub session_id: String,
+    /// The profile it opened under (for the route line after a restart).
+    pub profile: Option<String>,
+    /// When this session was recorded, ms since the Unix epoch.
+    pub created_ms: u64,
+    /// Time of the last message to the persona, ms since the Unix epoch.
     pub last_owner_ms: u64,
 }
 
@@ -90,23 +116,59 @@ pub fn plan(
     pending_approval: bool,
     forced_new: bool,
 ) -> Plan {
+    // A chat whose only session is a persona one carries a record with an
+    // empty default session id (record_persona creates the entry to hold
+    // the personas map). Empty means "no default session yet": plan a new
+    // one instead of resuming an empty id (issue #53, found in tests).
+    let session = session.filter(|s| !s.session_id.is_empty());
+    plan_with(
+        session.map(|s| (s.last_owner_ms, false)),
+        now_ms,
+        rollover_ms,
+        busy,
+        pending_approval,
+        forced_new,
+    )
+}
+
+/// [`plan`] with an explicit last-owner time and a durable flag: a durable
+/// persona session never rolls over for idleness (memory continuity, #41).
+#[allow(clippy::too_many_arguments)]
+fn plan_with(
+    s: Option<(u64, bool)>,
+    now_ms: u64,
+    rollover_ms: u64,
+    busy: bool,
+    pending_approval: bool,
+    forced_new: bool,
+) -> Plan {
+    let Some((last_owner_ms, durable)) = s else {
+        return Plan::NewSession {
+            reason: NewReason::NoSession,
+        };
+    };
     if forced_new {
         return Plan::NewSession {
             reason: NewReason::Forced,
         };
     }
-    let Some(s) = session else {
-        return Plan::NewSession {
-            reason: NewReason::NoSession,
-        };
-    };
-    let idle = now_ms.saturating_sub(s.last_owner_ms) >= rollover_ms;
+    let idle = !durable && now_ms.saturating_sub(last_owner_ms) >= rollover_ms;
     if idle && !busy && !pending_approval {
         Plan::NewSession {
             reason: NewReason::Idle,
         }
     } else {
         Plan::Reuse
+    }
+}
+
+/// Whether a persona session is reused: always, until serve rejects it.
+pub fn plan_persona(session: Option<&PersonaSession>) -> Plan {
+    match session {
+        Some(_) => Plan::Reuse,
+        None => Plan::NewSession {
+            reason: NewReason::NoSession,
+        },
     }
 }
 
@@ -197,8 +259,42 @@ impl SessionIndex {
                 session_id: session_id.to_owned(),
                 created_ms: now_ms,
                 last_owner_ms: now_ms,
+                suggestion: None,
+                dismissed: Vec::new(),
+                personas: BTreeMap::new(),
             },
         );
+        self.commit(next)
+    }
+
+    /// Record an open suggestion for the chat. No-op for an unknown chat.
+    pub fn set_suggestion(
+        &mut self,
+        chat: ChatId,
+        suggestion: Option<Suggestion>,
+    ) -> Result<(), IndexError> {
+        let mut next = self.chats.clone();
+        match next.get_mut(&chat.0) {
+            Some(s) => s.suggestion = suggestion,
+            None => return Ok(()),
+        }
+        self.commit(next)
+    }
+
+    /// Dismiss the open suggestion of the chat (cleared, topic remembered).
+    /// No-op for an unknown chat.
+    pub fn dismiss_suggestion(&mut self, chat: ChatId) -> Result<(), IndexError> {
+        let mut next = self.chats.clone();
+        match next.get_mut(&chat.0) {
+            Some(s) => {
+                if let Some(old) = s.suggestion.take() {
+                    if !s.dismissed.contains(&old.topic) {
+                        s.dismissed.push(old.topic);
+                    }
+                }
+            }
+            None => return Ok(()),
+        }
         self.commit(next)
     }
 
@@ -220,6 +316,82 @@ impl SessionIndex {
         }
         let mut next = self.chats.clone();
         next.remove(&chat.0);
+        self.commit(next)
+    }
+
+    /// The persona session of `(chat, handle)`, if any (issue #41).
+    pub fn persona(&self, chat: ChatId, handle: &str) -> Option<&PersonaSession> {
+        self.chats.get(&chat.0)?.personas.get(handle)
+    }
+
+    /// Record the session of `(chat, handle)`, replacing the old one. The chat
+    /// itself gets an index entry when it had none, so the map persists even
+    /// for a chat whose first message is a mention.
+    /// The persona sessions of this chat (issue #41), as (handle, profile,
+    /// session id) — used by `/persona list` to show what this chat has
+    /// actually talked to (issue #53 live feedback).
+    pub fn persona_rows(&self, chat: ChatId) -> Vec<(String, String, String)> {
+        self.chats
+            .get(&chat.0)
+            .map(|c| {
+                c.personas
+                    .iter()
+                    .map(|(h, p)| {
+                        (
+                            h.clone(),
+                            p.profile.clone().unwrap_or_else(|| h.clone()),
+                            p.session_id.clone(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn record_persona(
+        &mut self,
+        chat: ChatId,
+        handle: &str,
+        session_id: &str,
+        profile: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), IndexError> {
+        let mut next = self.chats.clone();
+        let entry = next.entry(chat.0).or_insert_with(|| ChatSession {
+            session_id: String::new(),
+            created_ms: now_ms,
+            last_owner_ms: now_ms,
+            suggestion: None,
+            dismissed: Vec::new(),
+            personas: BTreeMap::new(),
+        });
+        entry.personas.insert(
+            handle.to_owned(),
+            PersonaSession {
+                session_id: session_id.to_owned(),
+                profile: profile.map(str::to_owned),
+                created_ms: now_ms,
+                last_owner_ms: now_ms,
+            },
+        );
+        self.commit(next)
+    }
+
+    /// Record a message to a persona. No-op for an unknown persona.
+    pub fn touch_persona(
+        &mut self,
+        chat: ChatId,
+        handle: &str,
+        now_ms: u64,
+    ) -> Result<(), IndexError> {
+        let mut next = self.chats.clone();
+        match next
+            .get_mut(&chat.0)
+            .and_then(|c| c.personas.get_mut(handle))
+        {
+            Some(p) => p.last_owner_ms = now_ms,
+            None => return Ok(()),
+        }
         self.commit(next)
     }
 
@@ -289,7 +461,88 @@ mod tests {
             session_id: "srv-1".into(),
             created_ms: 0,
             last_owner_ms: last_owner,
+            suggestion: None,
+            dismissed: Vec::new(),
+            personas: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn suggestion_state_persists_and_dismissal_remembers_the_topic() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = index_path(&dir);
+        let mut idx = SessionIndex::open(&p).unwrap();
+        idx.dismiss_suggestion(CHAT).unwrap();
+        idx.set_suggestion(CHAT, None).unwrap();
+        idx.record_new_session(CHAT, "s", 1).unwrap();
+        let s = Suggestion {
+            topic: "review".into(),
+            handles: vec!["@a".into()],
+            rationale: String::new(),
+            preset: None,
+            budget: None,
+        };
+        idx.set_suggestion(CHAT, Some(s.clone())).unwrap();
+        assert_eq!(
+            SessionIndex::open(&p)
+                .unwrap()
+                .get(CHAT)
+                .unwrap()
+                .suggestion,
+            Some(s)
+        );
+        idx.dismiss_suggestion(CHAT).unwrap();
+        let again = SessionIndex::open(&p).unwrap().get(CHAT).unwrap().clone();
+        assert!(again.suggestion.is_none());
+        assert_eq!(again.dismissed, vec!["review".to_string()]);
+        assert_eq!(
+            again,
+            ChatSession {
+                session_id: "s".into(),
+                created_ms: 1,
+                last_owner_ms: 1,
+                suggestion: None,
+                dismissed: vec!["review".to_string()],
+                personas: BTreeMap::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn persona_sessions_persist_and_never_roll_over() {
+        const CHAT2: ChatId = ChatId(7);
+        let dir = tempfile::tempdir().unwrap();
+        let p = index_path(&dir);
+        let mut idx = SessionIndex::open(&p).unwrap();
+        idx.record_persona(
+            CHAT2,
+            "market-research",
+            "srv-1",
+            Some("market-research"),
+            1,
+        )
+        .unwrap();
+        idx.touch_persona(CHAT2, "market-research", 5).unwrap();
+        let again = SessionIndex::open(&p).unwrap();
+        let ps = again.persona(CHAT2, "market-research").unwrap();
+        assert_eq!(ps.session_id, "srv-1");
+        assert_eq!(ps.profile.as_deref(), Some("market-research"));
+        assert_eq!(ps.last_owner_ms, 5);
+        assert!(again.persona(CHAT2, "other").is_none());
+        assert_eq!(
+            plan_persona(again.persona(CHAT2, "market-research")),
+            Plan::Reuse
+        );
+        assert!(matches!(
+            plan_persona(None),
+            Plan::NewSession {
+                reason: NewReason::NoSession
+            }
+        ));
+        // The plain session of a chat with a persona only is still absent.
+        assert!(again.get(CHAT2).unwrap().session_id.is_empty());
+        // Touching an unknown persona is a no-op.
+        idx.touch_persona(CHAT2, "nope", 9).unwrap();
     }
 
     #[test]
@@ -415,7 +668,10 @@ mod tests {
             Some(&ChatSession {
                 session_id: "srv-9".into(),
                 created_ms: 100,
-                last_owner_ms: 250
+                last_owner_ms: 250,
+                suggestion: None,
+                dismissed: Vec::new(),
+                personas: BTreeMap::new()
             })
         );
     }

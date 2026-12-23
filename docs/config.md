@@ -12,7 +12,9 @@ of these is available, it is an error.
 
 `[tole]`: `url` (default `http://127.0.0.1:7801`, must be http or https with a host, no user name or password; plain http only to loopback),
 `token`, `token_file`, `basic_user`, `basic_password`, `profile` (optional,
-`[a-z0-9_-]{1,64}`), `cwd` (optional), `request_timeout_secs` (default 30, > 0),
+`[a-z0-9_-]{1,64}`), `default_profile` (optional, same rule; the fallback
+profile a session opens under when `profile` is unset; unset means tole's own
+default profile), `cwd` (optional), `request_timeout_secs` (default 30, > 0),
 `prompt_timeout_secs` (default 1800, > 0).
 
 `[telegram]`: `bot_token`, `bot_token_file`, `api_base` (default
@@ -34,6 +36,14 @@ slice 2.
 means pairing mode.
 
 `[sessions]`: `rollover_hours` (default 4, at least 1).
+
+`[escalation_presets.<name>]` (optional, see the README "Escalation
+suggestions"): the specialists the default (fallback) session may propose
+escalating to. `name` matches `[a-z0-9_-]{1,64}` (the profile name rule),
+`handles` is a list of tole handles (at least one non-blank; blanks and
+duplicates are ignored), `budget` is the estimated budget of the specialist
+session (default 0). A suggestion may only name a preset from this table;
+adding one needs no gateway code change. `--check` lists them.
 
 `[notify]` (off by default, see [notify.md](notify.md)): `enabled` (default
 false), `listen` (default `127.0.0.1:7811`; loopback unless `allow_non_loopback`
@@ -89,3 +99,21 @@ a user name or password (the `user:password@` part before the host); use the tok
 keys instead.
 
 Secrets are never printed: errors and `Debug` output show `***` or omit them.
+
+### `gateway.mentions`
+
+Mapping table for mention routing (issue #41): `handle = "profile-name"`.
+A message starting with `@handle` routes to a durable persona session under
+that profile. Handles with no entry use the handle itself as the profile
+name; when serve refuses it, the gateway falls back to the configured
+fallback profile and says so in the reply. Names follow the profile name
+rule.
+
+### `gateway.discussion`
+
+Options of a multi-mention discussion run (issue #45): `budget_tokens` and
+`max_rounds`, both optional positive integers; `criteria`, optional, a list
+of 1-12 acceptance criteria the discussion gate checks — when unset, the
+gateway sends the question itself as the single criterion. When a message
+mentions two or more personas, the gateway starts ONE discussion with those
+participants and these limits; values left unset are decided by serve.

@@ -6,6 +6,7 @@
 //! environment, then a token file, then the file itself. Secrets are
 //! [`Secret`] values and never appear in errors or logs.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -158,9 +159,76 @@ pub struct Config {
     /// The optional receiver for tole's signed outbound webhooks.
     #[serde(default)]
     pub notify: NotifySection,
+    /// The escalation presets the default session may offer (issue #39).
+    #[serde(default)]
+    pub escalation_presets: BTreeMap<String, EscalationPreset>,
     /// Where the gateway keeps its own state (the chat-to-session index).
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
+    /// The `[gateway]` table: gateway-wide routing options.
+    #[serde(default)]
+    pub gateway: GatewaySection,
+}
+
+/// The `[gateway]` table.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewaySection {
+    /// Mentionable handles and the profile each one routes to (issue #41):
+    /// `handle = "profile-name"`. A message starting with `@handle` opens (or
+    /// resumes) that persona's own session in the chat.
+    #[serde(default)]
+    pub mentions: BTreeMap<String, String>,
+    /// Options of a multi-mention discussion run (issue #45): `[gateway.discussion]`.
+    #[serde(default)]
+    pub discussion: DiscussionSection,
+}
+
+/// The `[gateway.discussion]` table (issue #45): the budget a folded
+/// discussion run gets. Both keys are optional; unset, tole's own defaults
+/// apply (the gateway then sends no value).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscussionSection {
+    /// Token budget of one run, in tole's budget units.
+    #[serde(default)]
+    pub budget_tokens: Option<u64>,
+    /// Most rounds the participants may take.
+    #[serde(default)]
+    pub max_rounds: Option<u32>,
+    /// Acceptance criteria the discussion gate checks (1-12 items). When
+    /// unset, the gateway sends the question itself as the one criterion.
+    #[serde(default)]
+    pub criteria: Option<Vec<String>>,
+}
+
+/// One `[escalation_presets.<name>]` table: a specialist the default
+/// session may propose escalating to. Config data only: a suggestion may
+/// name a configured preset, never one the model invents.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EscalationPreset {
+    /// The tole handles the specialist session is addressed with.
+    #[serde(default)]
+    pub handles: Vec<String>,
+    /// Estimated budget of the specialist session, in tole's budget units.
+    #[serde(default)]
+    pub budget: u64,
+}
+
+impl EscalationPreset {
+    /// `handles` with blanks and duplicates removed.
+    #[must_use]
+    pub fn clean_handles(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for h in &self.handles {
+            let h = h.trim();
+            if !h.is_empty() && !out.contains(&h) {
+                out.push(h);
+            }
+        }
+        out
+    }
 }
 
 /// The chat platform the gateway serves.
@@ -251,6 +319,10 @@ pub struct ToleSection {
     /// The tole profile every chat session opens under.
     #[serde(default)]
     pub profile: Option<String>,
+    /// The profile a chat session falls back to when neither a chat binding
+    /// (none exists yet) nor `profile` names one. Unset: tole's own default.
+    #[serde(default)]
+    pub default_profile: Option<String>,
     /// Working directory for new sessions; the serve workspace when unset.
     #[serde(default)]
     pub cwd: Option<String>,
@@ -271,6 +343,7 @@ impl Default for ToleSection {
             basic_user: None,
             basic_password: None,
             profile: None,
+            default_profile: None,
             cwd: None,
             request_timeout_secs: default_request_timeout_secs(),
             prompt_timeout_secs: default_prompt_timeout_secs(),
@@ -515,36 +588,42 @@ impl Config {
     /// `telegram.bot_token_file`, then `telegram.bot_token`.
     pub fn bot_token(&self, env: EnvFn<'_>) -> Result<Secret, ConfigError> {
         let t = &self.telegram;
-        if let Some(v) = env_value(env, ENV_BOT_TOKEN) {
-            return nonblank(Secret::new(v), &format!("env {ENV_BOT_TOKEN}"));
-        }
-        if let Some(p) = &t.bot_token_file {
-            return read_secret_file(p, "telegram.bot_token_file");
-        }
-        if let Some(s) = &t.bot_token {
-            return nonblank(s.clone(), "telegram.bot_token");
-        }
-        Err(ConfigError::Missing(format!(
-            "no Telegram bot token: set {ENV_BOT_TOKEN}, telegram.bot_token_file or telegram.bot_token"
-        )))
+        resolve_bot_token(
+            env,
+            BotTokenSources {
+                env_var: ENV_BOT_TOKEN,
+                token_file: t.bot_token_file.as_deref(),
+                inline: t.bot_token.as_ref(),
+                section: "telegram",
+                channel: "Telegram",
+            },
+        )
     }
 
     /// Resolve the Discord bot token: environment, then
     /// `discord.bot_token_file`, then `discord.bot_token`.
     pub fn discord_token(&self, env: EnvFn<'_>) -> Result<Secret, ConfigError> {
         let d = &self.discord;
-        if let Some(v) = env_value(env, ENV_DISCORD_TOKEN) {
-            return nonblank(Secret::new(v), &format!("env {ENV_DISCORD_TOKEN}"));
-        }
-        if let Some(p) = &d.bot_token_file {
-            return read_secret_file(p, "discord.bot_token_file");
-        }
-        if let Some(s) = &d.bot_token {
-            return nonblank(s.clone(), "discord.bot_token");
-        }
-        Err(ConfigError::Missing(format!(
-            "no Discord bot token: set {ENV_DISCORD_TOKEN}, discord.bot_token_file or discord.bot_token"
-        )))
+        resolve_bot_token(
+            env,
+            BotTokenSources {
+                env_var: ENV_DISCORD_TOKEN,
+                token_file: d.bot_token_file.as_deref(),
+                inline: d.bot_token.as_ref(),
+                section: "discord",
+                channel: "Discord",
+            },
+        )
+    }
+
+    /// The profile a chat session opens under: a chat binding (none exists
+    /// yet) would come first, then `tole.profile`, then `tole.default_profile`;
+    /// `None` is tole's own default profile.
+    pub fn session_profile(&self) -> Option<&str> {
+        self.tole
+            .profile
+            .as_deref()
+            .or(self.tole.default_profile.as_deref())
     }
 
     /// Check every value and report all problems at once. An empty allowlist
@@ -563,6 +642,11 @@ impl Config {
         if let Some(name) = &self.tole.profile {
             if !valid_profile_name(name) {
                 p.push("tole.profile must match [a-z0-9_-]{1,64}".into());
+            }
+        }
+        if let Some(name) = &self.tole.default_profile {
+            if !valid_profile_name(name) {
+                p.push("tole.default_profile must match [a-z0-9_-]{1,64}".into());
             }
         }
         if let Some(m) = url_problem("telegram.api_base", &self.telegram.api_base) {
@@ -586,6 +670,44 @@ impl Config {
             p.push("sessions.rollover_hours must be at least 1".into());
         }
         self.validate_notify(&mut p);
+        for (handle, profile) in &self.gateway.mentions {
+            if !valid_profile_name(handle) {
+                p.push(format!(
+                    "gateway.mentions: handle {handle:?} must match [a-z0-9_-]{{1,64}}"
+                ));
+            }
+            if !valid_profile_name(profile) {
+                p.push(format!(
+                    "gateway.mentions.{handle}: profile {profile:?} must match [a-z0-9_-]{{1,64}}"
+                ));
+            }
+        }
+        if self.gateway.discussion.budget_tokens == Some(0) {
+            p.push("gateway.discussion.budget_tokens must be greater than 0".into());
+        }
+        if self.gateway.discussion.max_rounds == Some(0) {
+            p.push("gateway.discussion.max_rounds must be greater than 0".into());
+        }
+        if let Some(c) = &self.gateway.discussion.criteria {
+            if c.is_empty() || c.len() > 12 {
+                p.push(format!(
+                    "gateway.discussion.criteria needs 1 to 12 items, got {}",
+                    c.len()
+                ));
+            }
+        }
+        for (name, preset) in &self.escalation_presets {
+            if !valid_profile_name(name) {
+                p.push(format!(
+                    "escalation_presets.{name} must match [a-z0-9_-]{{1,64}}"
+                ));
+            }
+            if preset.clean_handles().is_empty() {
+                p.push(format!(
+                    "escalation_presets.{name}.handles must name at least one handle"
+                ));
+            }
+        }
         if p.is_empty() {
             Ok(())
         } else {
@@ -645,6 +767,45 @@ impl Config {
 /// blank value is reported as `Some("")` so callers can reject it.
 fn env_value(env: EnvFn<'_>, key: &str) -> Option<String> {
     env(key)
+}
+
+/// Where a channel's bot token may come from, in resolution order.
+struct BotTokenSources<'a> {
+    /// Environment variable name.
+    env_var: &'static str,
+    /// The configured token file.
+    token_file: Option<&'a Path>,
+    /// The inline config value.
+    inline: Option<&'a Secret>,
+    /// The config table name (`telegram` or `discord`), for the key names.
+    section: &'static str,
+    /// The channel name in the missing-credential error (`Telegram`,
+    /// `Discord`).
+    channel: &'static str,
+}
+
+/// Resolve a bot token shared by every channel: environment, then the token
+/// file (with its permission and ownership checks), then the inline value.
+/// Error texts are the ones the per-channel accessors always produced.
+fn resolve_bot_token(env: EnvFn<'_>, s: BotTokenSources<'_>) -> Result<Secret, ConfigError> {
+    if let Some(v) = env_value(env, s.env_var) {
+        return nonblank(Secret::new(v), &format!("env {}", s.env_var));
+    }
+    if let Some(p) = s.token_file {
+        return read_secret_file(p, &format!("{}.bot_token_file", s.section));
+    }
+    if let Some(secret) = s.inline {
+        return nonblank(secret.clone(), &format!("{}.bot_token", s.section));
+    }
+    let BotTokenSources {
+        env_var,
+        section,
+        channel,
+        ..
+    } = s;
+    Err(ConfigError::Missing(format!(
+        "no {channel} bot token: set {env_var}, {section}.bot_token_file or {section}.bot_token"
+    )))
 }
 
 fn nonblank(s: Secret, what: &str) -> Result<Secret, ConfigError> {
@@ -823,7 +984,9 @@ fn is_loopback(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn valid_profile_name(n: &str) -> bool {
+/// The name rule one level up: mentions and profile names share it (issue
+/// #53 uses it for `/persona use` and `/discuss` names).
+pub fn valid_profile_name(n: &str) -> bool {
     (1..=64).contains(&n.len())
         && n.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
@@ -1058,6 +1221,100 @@ mod tests {
         assert_eq!(p.len(), 9, "{p:?}");
         let text = ConfigError::Invalid(p).to_string();
         assert!(text.contains("tole.url") && text.contains("rollover_hours"));
+    }
+
+    #[test]
+    fn default_profile_name_rule() {
+        assert_eq!(cfg("").tole.default_profile, None);
+        assert_eq!(
+            cfg("[tole]\ndefault_profile = \"someone\"\n")
+                .tole
+                .default_profile
+                .as_deref(),
+            Some("someone")
+        );
+        let p = problems("[tole]\ndefault_profile = \"Bad Name\"\n");
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("tole.default_profile"), "{p:?}");
+    }
+
+    #[test]
+    fn escalation_presets_parse_and_validate_their_names() {
+        assert!(cfg("").escalation_presets.is_empty());
+        let c = cfg("[escalation_presets.reviewer]\n\
+             handles = [\"@review\", \" @review \", \"\"]\nbudget = 5000\n\
+             [escalation_presets.security_audit]\nhandles = [\"@sec\"]\n");
+        c.validate().unwrap();
+        let r = &c.escalation_presets["reviewer"];
+        assert_eq!(r.handles.len(), 3);
+        assert_eq!(r.clean_handles(), vec!["@review"]);
+        assert_eq!(r.budget, 5000);
+        assert_eq!(c.escalation_presets["security_audit"].budget, 0);
+        // A preset name follows the profile name rule; a preset needs a handle.
+        let p = problems("[escalation_presets.\"Bad Name\"]\nhandles = [\"@x\"]\n");
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("escalation_presets.Bad Name"), "{p:?}");
+        let p = problems("[escalation_presets.empty]\nbudget = 1\n");
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("escalation_presets.empty.handles"), "{p:?}");
+        assert!(toml::from_str::<Config>("[escalation_presets.x]\nhandler = 1\n").is_err());
+    }
+    #[test]
+    fn mention_handles_parse_and_follow_the_profile_name_rule() {
+        assert!(cfg("").gateway.mentions.is_empty());
+        let c = cfg(
+            "[gateway.mentions]\nmarket-research = \"market-research\"\nreviewer = \"review\"\n",
+        );
+        c.validate().unwrap();
+        assert_eq!(c.gateway.mentions["market-research"], "market-research");
+        assert_eq!(c.gateway.mentions["reviewer"], "review");
+        // The handle and the profile follow the profile name rule, each
+        // reported on its own line.
+        let p = problems("[gateway.mentions]\n\"Bad Name\" = \"ok\"\n");
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].contains("Bad Name") && p[0].contains("handle"),
+            "{p:?}"
+        );
+        let p = problems("[gateway.mentions]\nok = \"Bad Name\"\n");
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].contains("gateway.mentions.ok") && p[0].contains("profile"),
+            "{p:?}"
+        );
+        let p = problems("[gateway.mentions]\n\"Bad\" = \"Worse\"\n");
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(toml::from_str::<Config>("[gateway.mentions]\nx = 1\n").is_err());
+        assert!(toml::from_str::<Config>("[gateway]\nother = 1\n").is_err());
+    }
+
+    #[test]
+    fn discussion_options_are_optional_and_positive() {
+        let c = cfg("");
+        assert_eq!(c.gateway.discussion, DiscussionSection::default());
+        c.validate().unwrap();
+        let c = cfg("[gateway.discussion]\nbudget_tokens = 20000\nmax_rounds = 4\n");
+        assert_eq!(c.gateway.discussion.budget_tokens, Some(20000));
+        assert_eq!(c.gateway.discussion.max_rounds, Some(4));
+        c.validate().unwrap();
+        let p = problems("[gateway.discussion]\nbudget_tokens = 0\nmax_rounds = 0\n");
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(p[0].contains("gateway.discussion.budget_tokens"), "{p:?}");
+        assert!(p[1].contains("gateway.discussion.max_rounds"), "{p:?}");
+        assert!(toml::from_str::<Config>("[gateway.discussion]\nother = 1\n").is_err());
+    }
+
+    #[test]
+    fn session_profile_precedence() {
+        assert_eq!(cfg("").session_profile(), None);
+        assert_eq!(
+            cfg("[tole]\ndefault_profile = \"someone\"\n").session_profile(),
+            Some("someone")
+        );
+        assert_eq!(
+            cfg("[tole]\nprofile = \"main\"\ndefault_profile = \"someone\"\n").session_profile(),
+            Some("main")
+        );
     }
 
     #[test]

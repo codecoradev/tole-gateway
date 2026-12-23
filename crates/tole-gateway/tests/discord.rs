@@ -7,12 +7,18 @@ use std::time::Duration;
 
 use fake_discord::FakeDiscord;
 use tole_gateway::channel::{
-    ApprovalPrompt, Button, ChatId, ChatPort, ChatSource, Inbound, UserId,
+    ApprovalPrompt, Button, ChatId, ChatPort, ChatSource, Inbound, MessageRef, UserId,
 };
 use tole_gateway::discord::{DiscordAdapter, DiscordConfig};
 use tole_gateway::secret::Secret;
 
 const TOKEN: &str = "PLANTED.discord-token-ZZZ";
+
+/// The gateway intents the adapter asks for: DIRECT_MESSAGES (1 << 12) and
+/// MESSAGE_CONTENT (1 << 15).
+fn model_intents() -> u64 {
+    (1 << 12) | (1 << 15)
+}
 
 fn adapter_config(fake: &FakeDiscord) -> DiscordConfig {
     DiscordConfig {
@@ -77,7 +83,7 @@ async fn identify_carries_the_token_and_dm_intent() {
         .find(|f| f["op"] == 2)
         .expect("an identify frame");
     assert_eq!(identify["d"]["token"], TOKEN);
-    assert_eq!(identify["d"]["intents"], 1 << 15); // DIRECT_MESSAGES
+    assert_eq!(identify["d"]["intents"], model_intents()); // DMs + message content
     assert!(frames
         .iter()
         .all(|f| f["d"].get("token").is_none() || f["op"] == 2 || f["op"] == 6));
@@ -172,40 +178,146 @@ async fn a_dropped_socket_reconnects_with_resume() {
     );
 }
 
-#[tokio::test]
-async fn slice2_port_methods_return_an_explicit_error() {
-    let (_fake, adapter) = setup().await;
-    let prompt = ApprovalPrompt {
-        text: "allow?".into(),
-        buttons: vec![vec![Button {
-            label: "Allow".into(),
-            data: "a:1".into(),
-        }]],
-    };
-    let e = adapter
-        .send_approval(ChatId(100), &prompt)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("slice 2"), "{e}");
-    let e = adapter
-        .finish_approval(
-            tole_gateway::channel::MessageRef {
-                chat: ChatId(100),
-                message_id: 1,
+fn prompt(data: &str) -> ApprovalPrompt {
+    ApprovalPrompt {
+        text: "Approval needed: write_file".into(),
+        buttons: vec![vec![
+            Button {
+                label: "Allow".into(),
+                data: format!("a1-{data}:y"),
             },
-            "done",
-        )
+            Button {
+                label: "Deny".into(),
+                data: format!("a1-{data}:n"),
+            },
+        ]],
+    }
+}
+
+/// Send a prompt and dispatch a press of its Allow button; returns the
+/// custom id that was pressed.
+async fn send_and_press(fake: &FakeDiscord, adapter: &DiscordAdapter, token: &str) -> String {
+    let message = adapter
+        .send_approval(ChatId(100), &prompt(token))
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("slice 2"), "{e}");
-    let e = adapter
-        .answer_callback("cb", None)
+        .unwrap();
+    let custom_id = format!("a1-{token}:y");
+    fake.dispatch_interaction(100, 200, message.message_id, &custom_id, "int-1", 1);
+    custom_id
+}
+
+#[tokio::test]
+async fn a_button_press_becomes_a_callback_and_sends_the_type6_ack() {
+    let (fake, adapter) = setup().await;
+    let custom_id = send_and_press(&fake, &adapter, "7").await;
+    let got = adapter.next().await.unwrap();
+    assert_eq!(
+        got,
+        vec![Inbound::Callback {
+            chat: ChatId(100),
+            user: UserId(200),
+            callback_id: "int-1".into(),
+            data: custom_id,
+            message: Some(MessageRef {
+                chat: ChatId(100),
+                message_id: 1000,
+            }),
+        }]
+    );
+    // The ack went out over REST at once: type 6, to the right interaction.
+    let callbacks = fake.callbacks();
+    assert_eq!(callbacks.len(), 1);
+    assert_eq!(callbacks[0].0, "int-1");
+    assert_eq!(callbacks[0].1, "tok-int-1");
+    assert_eq!(callbacks[0].2["type"], 6);
+}
+
+#[tokio::test]
+async fn send_approval_posts_buttons_with_the_custom_ids() {
+    let (fake, adapter) = setup().await;
+    let r = adapter
+        .send_approval(ChatId(100), &prompt("9"))
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("slice 2"), "{e}");
+        .unwrap();
+    assert_eq!(r.message_id, 1000);
+    let sent = fake.sent_messages();
+    assert_eq!(sent.len(), 1);
+    let row = &sent[0].1["components"][0];
+    assert_eq!(row["type"], 1);
+    assert_eq!(row["components"][0]["custom_id"], "a1-9:y");
+    assert_eq!(row["components"][0]["label"], "Allow");
+    assert_eq!(row["components"][0]["style"], 3);
+    assert_eq!(row["components"][1]["custom_id"], "a1-9:n");
+    assert_eq!(row["components"][1]["label"], "Deny");
+    assert_eq!(row["components"][1]["style"], 4);
+}
+
+#[tokio::test]
+async fn finish_approval_strips_the_buttons_and_adds_the_answer_line() {
+    let (fake, adapter) = setup().await;
+    let message = adapter
+        .send_approval(ChatId(100), &prompt("3"))
+        .await
+        .unwrap();
+    adapter
+        .finish_approval(message, "write_file: allowed.")
+        .await
+        .unwrap();
+    let edits = fake.edits();
+    assert_eq!(edits.len(), 1);
+    assert_eq!((edits[0].0, edits[0].1), (100, message.message_id));
+    assert_eq!(edits[0].2["content"], "write_file: allowed.");
+    assert_eq!(edits[0].2["components"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn an_unknown_or_expired_button_is_ignored_not_an_error() {
+    let (fake, adapter) = setup().await;
+    let custom_id = send_and_press(&fake, &adapter, "4").await;
+    // The prompt was closed before the app answered the press.
+    let message = MessageRef {
+        chat: ChatId(100),
+        message_id: 1000,
+    };
+    adapter
+        .finish_approval(message, "write_file: not answered in time, denied.")
+        .await
+        .unwrap();
+    let before = fake.edits().len();
+    // An answer on a button nobody remembers edits nothing and is Ok.
+    adapter
+        .answer_callback(&custom_id, Some("That request is no longer pending."))
+        .await
+        .unwrap();
+    assert_eq!(fake.edits().len(), before);
+    // A live prompt: the notice is shown by editing the message.
+    adapter
+        .send_approval(ChatId(100), &prompt("5"))
+        .await
+        .unwrap();
+    adapter
+        .answer_callback("a1-5:y", Some("Allowed"))
+        .await
+        .unwrap();
+    let edits = fake.edits();
+    let last = edits.last().unwrap();
+    assert_eq!(last.1, 1001);
+    assert_eq!(last.2["content"], "Allowed");
+    // A notice on a button never sent is ignored the same way.
+    adapter
+        .answer_callback("never-sent", Some("x"))
+        .await
+        .unwrap();
+    assert_eq!(fake.edits().len(), edits.len());
+}
+
+#[tokio::test]
+async fn approval_button_data_over_the_discord_limit_is_rejected() {
+    let (_fake, adapter) = setup().await;
+    let long = "x".repeat(101);
+    let mut p = prompt("1");
+    p.buttons[0][0].data = long;
+    assert!(adapter.send_approval(ChatId(100), &p).await.is_err());
 }
 
 #[tokio::test]

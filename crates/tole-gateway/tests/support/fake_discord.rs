@@ -22,8 +22,10 @@
 //! path (the next dispatch lands on the reconnected session).
 //!
 //! REST: `POST /channels/{id}/messages` records and answers an increasing
-//! `{"id": "..."}` starting at 1000; `POST /channels/{id}/typing` answers
-//! 204; `rate_limit_once(secs)` answers the next request with 429 +
+//! `{"id": "..."}` starting at 1000; `PATCH /channels/{id}/messages/{mid}`
+//! records the body (`edits()`); `POST /interactions/{id}/{token}/callback`
+//! records the type-6 ack (`callbacks()`); `POST /channels/{id}/typing`
+//! answers 204; `rate_limit_once(secs)` answers the next request with 429 +
 //! `Retry-After`. `sent_messages()` returns `(channel_id, body)` pairs.
 
 #![allow(dead_code)]
@@ -35,7 +37,7 @@ use std::time::Duration;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{patch, post};
 use axum::Json;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
@@ -48,6 +50,10 @@ struct RestInner {
     sent: Vec<(i64, Value)>,
     typing: Vec<i64>,
     next_message_id: u64,
+    /// `(channel_id, message_id, body)` of every message edit (PATCH).
+    edits: Vec<(i64, i64, Value)>,
+    /// `(interaction_id, token, body)` of every interaction callback.
+    callbacks: Vec<(String, String, Value)>,
     /// One entry per upcoming REST request: `Some` answers with that
     /// failure, `None` lets the request through.
     fail: Vec<Option<(u16, u64)>>,
@@ -200,6 +206,30 @@ impl FakeDiscord {
         self.shared.dispatch_notify.notify_one();
     }
 
+    /// Queue a button press: an `INTERACTION_CREATE` (type 3) on the DM
+    /// message `message_id` in `channel`, by `user`, with `custom_id`.
+    pub fn dispatch_interaction(
+        &self,
+        channel: i64,
+        user: i64,
+        message_id: i64,
+        custom_id: &str,
+        interaction_id: &str,
+        seq: u64,
+    ) {
+        self.shared.dispatches.lock().unwrap().push(json!({
+            "op": 0, "t": "INTERACTION_CREATE", "s": seq,
+            "d": {
+                "id": interaction_id, "token": format!("tok-{interaction_id}"),
+                "type": 3, "application_id": "9",
+                "data": {"custom_id": custom_id},
+                "message": {"id": message_id.to_string(), "channel_id": channel.to_string()},
+                "user": {"id": user.to_string()},
+            },
+        }));
+        self.shared.dispatch_notify.notify_one();
+    }
+
     /// Every frame the adapter sent, in order, parsed as JSON.
     pub fn client_frames(&self) -> Vec<Value> {
         self.shared.client_frames.lock().unwrap().clone()
@@ -213,6 +243,16 @@ impl FakeDiscord {
     /// `(channel_id, body)` of every REST message send.
     pub fn sent_messages(&self) -> Vec<(i64, Value)> {
         self.shared.rest.lock().unwrap().sent.clone()
+    }
+
+    /// `(channel_id, message_id, body)` of every message edit (PATCH).
+    pub fn edits(&self) -> Vec<(i64, i64, Value)> {
+        self.shared.rest.lock().unwrap().edits.clone()
+    }
+
+    /// `(interaction_id, token, body)` of every interaction callback.
+    pub fn callbacks(&self) -> Vec<(String, String, Value)> {
+        self.shared.rest.lock().unwrap().callbacks.clone()
     }
 
     /// Every channel id a typing indicator was posted to.
@@ -234,9 +274,52 @@ impl FakeDiscord {
 async fn rest_loop(shared: Arc<Shared>, listener: TcpListener) {
     let app = Router::new()
         .route("/channels/{id}/messages", post(send_message))
+        .route("/channels/{id}/messages/{mid}", patch(edit_message))
+        .route(
+            "/interactions/{id}/{token}/callback",
+            post(interaction_callback),
+        )
         .route("/channels/{id}/typing", post(typing))
         .with_state(shared);
     axum::serve(listener, app).await.expect("rest serve");
+}
+
+async fn edit_message(
+    State(shared): State<Arc<Shared>>,
+    AxumPath((id, mid)): AxumPath<(i64, i64)>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some((status, retry)) = shared.rest.lock().unwrap().fail.pop_front_or_default() {
+        return rate_limited(status, retry);
+    }
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    shared.rest.lock().unwrap().edits.push((id, mid, body));
+    Json(json!({"id": mid.to_string()})).into_response()
+}
+
+async fn interaction_callback(
+    State(shared): State<Arc<Shared>>,
+    AxumPath((id, token)): AxumPath<(String, String)>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some((status, retry)) = shared.rest.lock().unwrap().fail.pop_front_or_default() {
+        return rate_limited(status, retry);
+    }
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    shared
+        .rest
+        .lock()
+        .unwrap()
+        .callbacks
+        .push((id, token, body));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn rate_limited(status: u16, retry: u64) -> Response {
+    let mut r = (StatusCode::from_u16(status).unwrap(), "too many").into_response();
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, retry.to_string().parse().unwrap());
+    r
 }
 
 async fn send_message(

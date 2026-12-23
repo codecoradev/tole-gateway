@@ -112,6 +112,27 @@ fn run(config: PathBuf, check: bool) -> ExitCode {
                         "is NOT reachable (the gateway would keep retrying)"
                     }
                 );
+                println!(
+                    "tole-gateway: default profile {}",
+                    report.effective_profile_name()
+                );
+                match report.mentions.is_empty() {
+                    true => println!("tole-gateway: mentionable handles none"),
+                    false => {
+                        println!("tole-gateway: mentionable handles:");
+                        for line in report.mention_lines() {
+                            println!("tole-gateway:   {line}");
+                        }
+                    }
+                }
+                println!(
+                    "tole-gateway: escalation presets {}",
+                    if report.escalation_presets.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        report.escalation_presets.join(", ")
+                    }
+                );
             }
             ExitCode::SUCCESS
         }
