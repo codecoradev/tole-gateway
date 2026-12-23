@@ -39,6 +39,7 @@ use crate::notify::{NotifyHub, TurnCode, TurnFinished, TurnStatus};
 use crate::sessions::{can_force_new, plan, plan_persona, Clock, NewReason, Plan, SessionIndex};
 use crate::tole_client::ToleApi;
 use crate::types::{ApprovalRow, ApprovalStatus, Decision, PromptOutcome};
+use serde_json::Value;
 
 const HELP: &str = "\
 I pass your messages to tole and bring the answers back.\n\
@@ -201,6 +202,29 @@ fn escalation_line(
         topic,
         preset.unwrap_or("none")
     )
+}
+
+/// The outcome a chat reader sees — not raw JSON (found live: an end user
+/// should not have to read a gate-report object). A `report` field is the
+/// run's own summary; otherwise one `key: value` line per field, nested
+/// values compact.
+fn render_outcome(outcome: &Value) -> String {
+    match outcome {
+        Value::Object(map) => {
+            if let Some(Value::String(report)) = map.get("report") {
+                return report.clone();
+            }
+            map.iter()
+                .map(|(k, v)| match v {
+                    Value::String(s) => format!("• {k}: {s}"),
+                    other => format!("• {k}: {other}"),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
 }
 
 /// The transparency line for one session-routing decision. Pure; the app
@@ -980,11 +1004,12 @@ where
                     if status.is_closed() {
                         let outcome = status
                             .outcome
-                            .map(|o| o.to_string())
-                            .unwrap_or_else(|| "{}".to_owned());
+                            .as_ref()
+                            .map(render_outcome)
+                            .unwrap_or_else(|| "nothing reported".to_owned());
                         self.say(
                             chat,
-                            &format!("The discussion with {named} closed: {outcome}"),
+                            &format!("The discussion with {named} closed — {outcome}"),
                         )
                         .await;
                         return;
@@ -2289,5 +2314,30 @@ mod tests {
     fn error_text_never_echoes_transport_details() {
         let t = tole_error_text(&ToleError::Transport("http://x/secret".into()));
         assert!(!t.contains("secret"));
+    }
+}
+
+#[cfg(test)]
+mod render_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn a_report_field_is_the_summary_the_reader_sees() {
+        let o = serde_json::json!({"report": "use postgres", "rounds": 1});
+        assert_eq!(render_outcome(&o), "use postgres");
+    }
+
+    #[test]
+    fn an_object_without_a_report_renders_one_line_per_field() {
+        let o = serde_json::json!({"verdict": "go", "tokens": 3204});
+        // serde_json maps are sorted, so fields come out alphabetical.
+        assert_eq!(render_outcome(&o), "• tokens: 3204\n• verdict: go");
+    }
+
+    #[test]
+    fn scalars_and_nested_values_still_render_something_readable() {
+        assert_eq!(render_outcome(&serde_json::json!("plain")), "plain");
+        assert!(render_outcome(&serde_json::json!([1, 2])).contains("1"));
+        assert_eq!(render_outcome(&serde_json::json!(null)), "null");
     }
 }
