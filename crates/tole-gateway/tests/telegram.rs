@@ -310,7 +310,10 @@ async fn typing_answer_and_commands() {
         .iter()
         .map(|c| c["command"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(names, vec!["new", "cancel", "status", "help"]);
+    assert_eq!(
+        names,
+        vec!["new", "cancel", "status", "persona", "discuss", "help"]
+    );
 }
 
 #[tokio::test]

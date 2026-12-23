@@ -116,6 +116,11 @@ pub fn plan(
     pending_approval: bool,
     forced_new: bool,
 ) -> Plan {
+    // A chat whose only session is a persona one carries a record with an
+    // empty default session id (record_persona creates the entry to hold
+    // the personas map). Empty means "no default session yet": plan a new
+    // one instead of resuming an empty id (issue #53, found in tests).
+    let session = session.filter(|s| !s.session_id.is_empty());
     plan_with(
         session.map(|s| (s.last_owner_ms, false)),
         now_ms,

@@ -984,7 +984,9 @@ fn is_loopback(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn valid_profile_name(n: &str) -> bool {
+/// The name rule one level up: mentions and profile names share it (issue
+/// #53 uses it for `/persona use` and `/discuss` names).
+pub fn valid_profile_name(n: &str) -> bool {
     (1..=64).contains(&n.len())
         && n.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')

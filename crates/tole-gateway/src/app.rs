@@ -47,10 +47,19 @@ I pass your messages to tole and bring the answers back.\n\
 /new      start a fresh session\n\
 /cancel   stop the running turn, or deny a pending approval\n\
 /status   show the state of the current session\n\
+/persona  list, select or clear the chat's persona (/persona help)\n\
+/discuss  start a discussion between personas: /discuss a,b question\n\
 /help     this message\n\
 \n\
 When tole needs permission for an action I show Allow and Deny buttons. \
 An approval you do not answer is denied.";
+
+const PERSONA_USAGE: &str = "\
+Usage:\n\
+/persona list            — personas the gateway knows\n\
+/persona use <name>      — make <name> the default persona for this chat\n\
+/persona reset           — back to the default routing\n\
+/persona show <name>     — which profile a handle resolves to";
 
 /// Timing knobs. The defaults suit production; tests shorten them.
 #[derive(Debug, Clone)]
@@ -279,6 +288,11 @@ struct Inner<K: Clock, S: PairingCodeSource> {
     /// as an approval and vice versa.
     suggestion_buttons: SuggestionButtons,
     chats: HashMap<ChatId, ChatRun>,
+    /// The persona `/persona use <name>` selected for a chat (issue #53):
+    /// the chat's plain messages route to that persona's durable session
+    /// until `/persona reset`. In-memory on purpose — a restart returns to
+    /// the default routing.
+    active_persona: HashMap<ChatId, String>,
     pairing_mode: bool,
     pairing_expires_ms: Option<u64>,
     /// Approvals whose denial could not be recorded; the next sweep retries.
@@ -333,6 +347,10 @@ enum Command {
     Cancel,
     Status,
     Help,
+    /// Persona surface (issue #53): list/use/reset/show.
+    Persona,
+    /// `/discuss a,b <question>` — one discussion run (issue #53).
+    Discuss,
     Unknown,
 }
 
@@ -347,6 +365,8 @@ fn parse_command(text: &str) -> Option<Command> {
         "/cancel" => Command::Cancel,
         "/status" => Command::Status,
         "/help" | "/start" => Command::Help,
+        "/persona" => Command::Persona,
+        "/discuss" => Command::Discuss,
         _ => Command::Unknown,
     })
 }
@@ -510,6 +530,7 @@ where
                 buttons: ApprovalButtons::new(),
                 suggestion_buttons: SuggestionButtons::new(),
                 chats: HashMap::new(),
+                active_persona: HashMap::new(),
                 pairing_mode,
                 pairing_expires_ms: None,
                 retry_deny: Vec::new(),
@@ -739,6 +760,8 @@ where
             Some(Command::Cancel) => self.cmd_cancel(chat).await,
             Some(Command::Status) => self.cmd_status(chat).await,
             Some(Command::Help) => self.say(chat, HELP).await,
+            Some(Command::Persona) => self.cmd_persona(chat, text).await,
+            Some(Command::Discuss) => self.cmd_discuss(chat, text).await,
             Some(Command::Unknown) => self.say(chat, "Unknown command. /help lists them.").await,
             None => self.on_text(chat, text).await,
         }
@@ -804,6 +827,158 @@ where
         }
     }
 
+    /// The `/persona` surface (issue #53): list, use, reset, show. The
+    /// config files stay the only way to create or change a persona — the
+    /// chat commands read and select.
+    async fn cmd_persona(&self, chat: ChatId, text: &str) {
+        let args = text.trim().strip_prefix("/persona").unwrap_or("").trim();
+        let mut sub = args.split_whitespace();
+        match sub.next() {
+            None | Some("list") => self.persona_list(chat).await,
+            Some("use") => match sub.next() {
+                Some(name) => self.persona_use(chat, name).await,
+                None => self.say(chat, PERSONA_USAGE).await,
+            },
+            Some("reset") => self.persona_reset(chat).await,
+            Some("show") => match sub.next() {
+                Some(name) => self.persona_show(chat, name).await,
+                None => self.say(chat, PERSONA_USAGE).await,
+            },
+            _ => self.say(chat, PERSONA_USAGE).await,
+        }
+    }
+
+    async fn persona_list(&self, chat: ChatId) {
+        let active = self.with(|i| i.active_persona.get(&chat).cloned());
+        let mut lines: Vec<String> = self
+            .settings
+            .mentions
+            .iter()
+            .map(|(h, p)| {
+                let mark = if active.as_deref() == Some(h.as_str()) {
+                    " (active)"
+                } else {
+                    ""
+                };
+                format!("• @{h} → {p}{mark}")
+            })
+            .collect();
+        if lines.is_empty() {
+            lines.push(
+                "No explicit persona mapping. A handle that names a profile \
+                 still works as a mention or with /persona use."
+                    .to_owned(),
+            );
+        }
+        if let Some(a) = &active {
+            let mapped = self.settings.mentions.iter().any(|(h, _)| h == a);
+            if !mapped {
+                lines.push(format!("• @{a} (active, by identity)"));
+            }
+        }
+        lines.push(
+            "/persona use <name> selects; /persona reset returns to the default routing.".into(),
+        );
+        self.say(chat, &lines.join("\n")).await;
+    }
+
+    async fn persona_use(&self, chat: ChatId, name: &str) {
+        let name = name.trim().trim_start_matches('@').to_lowercase();
+        if !crate::config::valid_profile_name(&name) {
+            let notice = mentions::fallback_notice(name.as_str(), self.settings.resolve_profile());
+            self.say(chat, &notice).await;
+            return;
+        }
+        match mentions::resolve(
+            &name,
+            &self.settings.mentions,
+            self.settings.resolve_profile(),
+        ) {
+            Resolved::Explicit { .. } | Resolved::Identity { .. } => {
+                self.with(|i| i.active_persona.insert(chat, name.clone()));
+                self.say(
+                    chat,
+                    &format!(
+                        "Persona @{name} is the default for this chat. Plain messages go to its \
+                         session; /persona reset returns to the default routing."
+                    ),
+                )
+                .await;
+            }
+            _ => {
+                let notice = mentions::fallback_notice(&name, self.settings.resolve_profile());
+                self.say(chat, &notice).await;
+            }
+        }
+    }
+
+    async fn persona_reset(&self, chat: ChatId) {
+        let had = self.with(|i| i.active_persona.remove(&chat)).is_some();
+        if had {
+            self.say(chat, "Persona cleared; the default routing is back.")
+                .await;
+        } else {
+            self.say(chat, "No persona is set for this chat.").await;
+        }
+    }
+
+    async fn persona_show(&self, chat: ChatId, name: &str) {
+        let name = name.trim().trim_start_matches('@').to_lowercase();
+        match mentions::resolve(
+            &name,
+            &self.settings.mentions,
+            self.settings.resolve_profile(),
+        ) {
+            Resolved::Explicit { profile } => {
+                self.say(
+                    chat,
+                    &format!("@{name} → profile {profile} (explicit mapping)"),
+                )
+                .await;
+            }
+            Resolved::Identity { profile } => {
+                self.say(chat, &format!("@{name} → profile {profile} (by identity)"))
+                    .await;
+            }
+            _ => {
+                self.say(
+                    chat,
+                    &mentions::fallback_notice(&name, self.settings.resolve_profile()),
+                )
+                .await
+            }
+        }
+    }
+
+    /// `/discuss a,b <question>` (issue #53): starts ONE discussion run with
+    /// the named personas — the same path the `@a @b` fold uses. On
+    /// Telegram this is the safe way to fold (an `@` token can link a real
+    /// username there).
+    async fn cmd_discuss(&self, chat: ChatId, text: &str) {
+        let args = text.trim().strip_prefix("/discuss").unwrap_or("").trim();
+        let (csv, question) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+        let handles: Vec<mentions::Mention> = csv
+            .split(',')
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(|h| h.trim_start_matches('@').to_lowercase())
+            .filter(|h| crate::config::valid_profile_name(h))
+            .map(|h| mentions::Mention {
+                handle: h,
+                rest: String::new(),
+            })
+            .collect();
+        if handles.len() < 2 {
+            self.say(
+                chat,
+                "Usage: /discuss <persona1>,<persona2>[,...] <question> — at least two personas.",
+            )
+            .await;
+            return;
+        }
+        self.run_discussion(chat, question, &handles).await;
+    }
+
     async fn run_message(&self, chat: ChatId, text: &str) {
         let handles = mentions::parse_all(text);
         // Two or more personas fold into ONE discussion run (issue #45, the
@@ -812,14 +987,25 @@ where
             return self.run_discussion(chat, text, &handles).await;
         }
         let mention = mentions::parse(text);
+        let active = self
+            .with(|i| i.active_persona.get(&chat).cloned())
+            .filter(|_| mention.is_none());
         let (session_id, profile, persona) = match &mention {
             Some(m) => match self.ensure_persona(chat, &m.handle).await {
                 Ok(r) => r,
                 Err(f) => return self.report(chat, &f).await,
             },
-            None => match self.ensure_session(chat).await {
-                Ok(id) => (id, self.settings.resolve_profile().map(str::to_owned), None),
-                Err(f) => return self.report(chat, &f).await,
+            None => match active {
+                // `/persona use <name>` makes the chat's plain messages
+                // route to that persona's durable session (issue #53).
+                Some(handle) => match self.ensure_persona(chat, &handle).await {
+                    Ok(r) => r,
+                    Err(f) => return self.report(chat, &f).await,
+                },
+                None => match self.ensure_session(chat).await {
+                    Ok(id) => (id, self.settings.resolve_profile().map(str::to_owned), None),
+                    Err(f) => return self.report(chat, &f).await,
+                },
             },
         };
         let body = mention.as_ref().map_or(text, |m| m.rest.as_str());

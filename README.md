@@ -117,6 +117,24 @@ that tap, and dismissing is free.
   (`handles`, `budget`): a suggestion can only name a configured preset, never
   one the model invents. `tole-gateway --check` lists them.
 
+## Persona commands
+
+Personas come from config files (tole user-config profiles plus the
+gateway's `[gateway.mentions]` mapping); the chat commands only read and
+select (issue #53, the owner's Telegram decision):
+
+- `/persona list` — known mappings, with the chat's active persona marked
+- `/persona use <name>` — the chat's plain messages route to that persona's
+  durable session, no `@` needed; an unknown name gets the refusal notice
+- `/persona reset` — back to the default routing
+- `/persona show <name>` — which profile a handle resolves to
+- `/discuss a,b question` — ONE discussion run with those personas; the
+  Telegram-safe way to fold, where an `@` token can link a real username
+
+The active persona is per chat and in-memory: a gateway restart returns
+to the default routing. On Telegram the commands are registered with
+`setMyCommands` at startup so they appear in the menu.
+
 ## Mention routing
 
 A message that starts with `@handle` routes to that persona's own session

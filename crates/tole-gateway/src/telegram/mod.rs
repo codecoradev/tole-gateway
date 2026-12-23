@@ -92,6 +92,8 @@ impl TelegramAdapter {
             {"command": "new", "description": "Start a new session"},
             {"command": "cancel", "description": "Cancel the running turn"},
             {"command": "status", "description": "Show the session status"},
+            {"command": "persona", "description": "List, select or clear the chat's persona"},
+            {"command": "discuss", "description": "Start a discussion between personas"},
             {"command": "help", "description": "Show help"},
         ]});
         self.api
