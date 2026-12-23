@@ -47,6 +47,12 @@ pub trait ToleApi: Send + Sync {
     /// `GET /health`.
     fn health(&self) -> impl Future<Output = Result<(), ToleError>> + Send;
 
+    /// `GET /profiles` (tole #1238): the user-config profiles as display
+    /// rows, for `/persona list` and the `/discuss` usage hint. `None`
+    /// means the serve does not expose the route (an older serve) or the
+    /// call failed — the caller degrades to what it knows locally.
+    fn list_profiles(&self) -> impl Future<Output = Option<Vec<serde_json::Value>>> + Send;
+
     /// `POST /sessions` with an optional profile and working directory.
     fn create_session(
         &self,
@@ -428,6 +434,22 @@ impl ToleApi for HttpToleClient {
         self.send(Method::GET, url, None, self.request_timeout, false)
             .await
             .map(|_| ())
+    }
+
+    async fn list_profiles(&self) -> Option<Vec<serde_json::Value>> {
+        let url = self.url(&["profiles"], &[]);
+        // 404 = an older serve without the route; any other failure is the
+        // serve being down — both degrade to `None`, the local knowledge.
+        match self
+            .send(Method::GET, url, None, self.request_timeout, false)
+            .await
+        {
+            Ok(reply) => {
+                let v: serde_json::Value = serde_json::from_slice(&reply.body).ok()?;
+                v.get("profiles").and_then(|p| p.as_array()).cloned()
+            }
+            Err(_) => None,
+        }
     }
 
     async fn create_session(

@@ -2196,9 +2196,84 @@ async fn persona_list_of_a_fresh_chat_says_no_persona_used_yet() {
     wait_until("the empty list line", || {
         texts(&r.tg)
             .iter()
-            .any(|t| t.contains("No persona used yet"))
+            .any(|t| t.contains("No persona defined yet"))
     })
     .await;
+}
+
+/// The serve's `GET /profiles` rows (tole #1238) are the full menu: a
+/// profile the chat has never talked to is visible, so `/discuss` and
+/// `/persona use` are usable from day one.
+#[tokio::test]
+async fn persona_list_shows_the_serve_profiles_the_chat_never_used() {
+    let r = rig(&[OWNER]).await;
+    r.tole.set_profiles(Some(vec![
+        serde_json::json!({"name": "default", "persona": "The plain assistant.", "models": {"default": "light"}}),
+        serde_json::json!({"name": "reviewer", "persona": "You review architecture.", "models": {"default": "light"}}),
+    ]));
+
+    r.app.handle(msg(OWNER, OWNER, "/persona list")).await;
+    wait_until("the serve profile line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("@reviewer → reviewer — You review architecture."))
+    })
+    .await;
+    assert!(
+        texts(&r.tg)
+            .last()
+            .unwrap()
+            .contains("@default → default — The plain assistant."),
+        "both profiles are listed: {:?}",
+        texts(&r.tg).last().unwrap()
+    );
+}
+
+/// An older serve without `GET /profiles` degrades to the local knowledge
+/// (explicit mappings plus the chat's sessions) — never an error.
+#[tokio::test]
+async fn persona_list_survives_a_serve_without_the_profiles_route() {
+    let r = rig_with(&[OWNER], |s| {
+        s.mentions.insert("tester".into(), "specialist".into());
+    })
+    .await;
+    // profiles stays None: the route 404s.
+
+    r.app.handle(msg(OWNER, OWNER, "/persona list")).await;
+    wait_until("the explicit mapping line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("@tester → specialist"))
+    })
+    .await;
+}
+
+/// The `/discuss` usage hint names the serve profiles too.
+#[tokio::test]
+async fn discuss_usage_names_the_serve_profiles() {
+    let r = rig(&[OWNER]).await;
+    r.tole.set_profiles(Some(vec![
+        serde_json::json!({"name": "default", "persona": "The plain assistant."}),
+        serde_json::json!({"name": "reviewer", "persona": "You review architecture."}),
+    ]));
+
+    r.app
+        .handle(msg(OWNER, OWNER, "/discuss give me ideas"))
+        .await;
+    wait_until("the usage line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("at least two personas"))
+    })
+    .await;
+    assert!(
+        texts(&r.tg)
+            .last()
+            .unwrap()
+            .contains("Known here: @default, @reviewer"),
+        "serve profiles are named: {:?}",
+        texts(&r.tg).last().unwrap()
+    );
 }
 
 #[tokio::test]
