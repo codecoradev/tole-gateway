@@ -40,6 +40,11 @@
 //! - Failures: `fail(method, path, status, error_text)` makes that exact route
 //!   (decoded path, no query) answer the given status and `{"error": text}`;
 //!   `fail_with_body(...)` sends a raw body; `clear_failures()` removes them.
+//! - Discussions (issue #45): `POST /discussions` answers `202 {"id": "dis-N"}`
+//!   (a missing `question` or a non-array `participants` is a 400);
+//!   `POST /discussions/estimate` answers an `estimatedTokens` guess;
+//!   `GET /discussions/{id}` answers `running` until
+//!   `set_discussion_answer(value)` says otherwise (an unknown id is a 404).
 //! - Log: `requests()` returns every request as a `LoggedRequest` with the
 //!   method, raw path and query, the auth scheme seen (never the secret
 //!   value) and the JSON body. `last_request()`, `requests_to(path)`.
@@ -121,7 +126,8 @@ enum Credential {
     Basic(String, String),
 }
 
-#[derive(Default)]
+// `Default` is implemented by hand: `discussion_answer` starts as a real
+// running-discussion body, not `Value::Null`.
 struct Inner {
     credential: Option<Credential>,
     prompts: VecDeque<PromptStep>,
@@ -143,6 +149,37 @@ struct Inner {
     next_session: u64,
     /// Sessions whose status reports a running turn.
     busy: Vec<String>,
+    /// Discussions started with `POST /discussions`: id -> `GET` answer.
+    discussions: HashMap<String, Value>,
+    next_discussion: u64,
+    /// The answer `GET /discussions/{id}` gives (a running discussion).
+    discussion_answer: Value,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            credential: None,
+            prompts: VecDeque::new(),
+            approvals: Vec::new(),
+            sessions: HashMap::new(),
+            dormant: HashMap::new(),
+            unknown_prompt_500: false,
+            failures: Vec::new(),
+            apply_then_fail: false,
+            audit_pending: Vec::new(),
+            decisions: Vec::new(),
+            log: Vec::new(),
+            next_session: 0,
+            busy: Vec::new(),
+            discussions: HashMap::new(),
+            next_discussion: 0,
+            discussion_answer: json!({
+                "id": "dis-?", "state": "running", "outcome": null,
+                "rounds": [], "report": null, "tokensUsed": 0, "budgetTokens": 0
+            }),
+        }
+    }
 }
 
 type Shared = Arc<Mutex<Inner>>;
@@ -362,6 +399,18 @@ impl FakeTole {
     /// Requests whose raw path equals `path`.
     pub fn requests_to(&self, path: &str) -> Vec<LoggedRequest> {
         self.with(|s| s.log.iter().filter(|r| r.path == path).cloned().collect())
+    }
+
+    /// The answer `GET /discussions/{id}` gives from now on, for example
+    /// `{"id": "dis-1", "state": "closed", "outcome": {"report": "..."}}`.
+    /// Every started discussion is answered with it (the last one set wins).
+    pub fn set_discussion_answer(&self, answer: Value) {
+        self.with(|s| {
+            s.discussion_answer = answer.clone();
+            for a in s.discussions.values_mut() {
+                *a = answer.clone();
+            }
+        });
     }
 }
 
@@ -599,6 +648,30 @@ fn route(s: &mut Inner, method: &str, seg: &[String], query: &str, body: &Value)
                 not_found("unknown session")
             }
         }
+        ("POST", ["discussions"]) => {
+            if body.get("question").and_then(Value::as_str).is_none() {
+                return Routed::Now(400, json!({"error": "question must be a string"}));
+            }
+            if body.get("participants").and_then(Value::as_array).is_none() {
+                return Routed::Now(
+                    400,
+                    json!({"error": "participants must be an array of strings"}),
+                );
+            }
+            s.next_discussion += 1;
+            let id = format!("dis-{}", s.next_discussion);
+            s.discussions
+                .insert(id.clone(), s.discussion_answer.clone());
+            Routed::Now(202, json!({ "id": id }))
+        }
+        ("POST", ["discussions", "estimate"]) => Routed::Now(
+            200,
+            json!({ "estimatedTokens": 1000 * body["participants"].as_array().map_or(1, Vec::len) }),
+        ),
+        ("GET", ["discussions", id]) => match s.discussions.get(*id) {
+            Some(a) => Routed::Now(200, a.clone()),
+            None => not_found("no such discussion"),
+        },
         ("GET", ["approvals"]) => {
             let session = query_param(query, "session");
             let list: Vec<&Value> = s

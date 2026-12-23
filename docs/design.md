@@ -67,6 +67,11 @@ logic. Sessions, tools, approvals, budgets and storage stay in tole.
 - A persona session is one durable session per (chat, handle), exempt from
   the 4-hour idle rollover; a serve-side rejection of its id opens a fresh
   one under the same handle. Its approvals surface in the origin chat.
+- A message mentioning two or more personas folds into ONE discussion run
+  (serve #1042, the tole #977 amendment): participants = the resolved
+  profiles in first-mention order, question = the handle-stripped message,
+  priced by `[gateway.discussion]`; one attempt, the outcome delivered in
+  the origin chat; a single mention keeps its persona session (issue #45).
 - A new session starts after **4 hours without a message from the owner**, or
   on `/new`.
   - Only the owner's messages count toward the idle time.

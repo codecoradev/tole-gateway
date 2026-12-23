@@ -138,6 +138,12 @@ instead of the chat's fallback session (issue #41, tole#969 part 1):
 - The route line carries `mention=<handle>` and `reason=mention` whenever a
   message routes by mention. `tole-gateway --check` lists the mentionable
   handles and the profiles they resolve to.
+- A message mentioning several personas folds into ONE discussion run
+  (`POST /discussions`, serve #1042): the resolved profiles form the
+  participant set, the message without its handle tokens is the question,
+  and `[gateway.discussion]` (`budget_tokens`, `max_rounds`) prices it. The
+  run is polled and its outcome delivered in the same chat; a start failure
+  is reported and never retried.
 
 ## Security model
 

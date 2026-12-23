@@ -172,6 +172,36 @@ impl Entry {
     }
 }
 
+/// The answer of `POST /discussions` (HTTP 202): the discussion started and
+/// runs on its own; read it with `GET /discussions/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DiscussionOpen {
+    /// The discussion id.
+    pub id: String,
+}
+
+/// The part of `GET /discussions/{id}` the gateway uses. Unknown fields
+/// (rounds, the report, the checklist) are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DiscussionStatus {
+    /// The discussion id.
+    #[serde(default)]
+    pub id: String,
+    /// `running`, `interrupted`, `closed`, ... as serve reports it.
+    #[serde(default)]
+    pub state: String,
+    /// The outcome object once the discussion closed; absent while running.
+    #[serde(default)]
+    pub outcome: Option<Value>,
+}
+
+impl DiscussionStatus {
+    /// True when the ledger carries an outcome (the discussion is over).
+    pub fn is_closed(&self) -> bool {
+        self.outcome.is_some()
+    }
+}
+
 /// One page of `GET /sessions/{id}/entries?after=<seq>&limit=<n>`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
