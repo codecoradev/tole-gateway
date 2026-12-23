@@ -28,10 +28,16 @@ pub struct Mention {
 /// The first word of `text` as a mention, when it is one. A lone `@`, a
 /// handle with characters outside `[A-Za-z0-9_-]` or a handle longer than 64
 /// bytes is not a mention; a message that does not start with `@` is not one
-/// either.
+/// either. Trailing punctuation is stripped first: a person writes
+/// `ask @reviewer: why`.
+fn clean_token(w: &str) -> &str {
+    w.trim_end_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+}
+
 pub fn parse(text: &str) -> Option<Mention> {
     let t = text.trim_start();
     let (first, rest) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
+    let first = clean_token(first);
     let handle = first.strip_prefix('@')?;
     if handle.is_empty() || handle.len() > 64 || !valid_handle(handle) {
         return None;
@@ -190,10 +196,12 @@ mod tests {
         let three = parse_all("@a x @b y @c");
         assert_eq!(three.len(), 3);
         // Invalid tokens are skipped, repeats keep their first position.
+        // "@Bad!" parses as the handle "bad" — trailing punctuation is
+        // stripped (a person writes "@reviewer:" just the same).
         let mixed = parse_all("@Bad! @ok mail me@x.com @ok @Ünïcode @second");
         assert_eq!(
             mixed.iter().map(|m| m.handle.as_str()).collect::<Vec<_>>(),
-            ["ok", "second"]
+            ["bad", "ok", "second"]
         );
         assert_eq!(strip_handles("@a x @Bad! @b y"), "x y");
     }
@@ -205,7 +213,8 @@ mod tests {
             "email me at a@b.com",
             "@",
             "@ bad",
-            "@Bad!",
+            // Mid-token punctuation is not stripped — only trailing.
+            "@re:view",
             "@Ünïcode",
             "@way_too_long_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ] {
@@ -269,5 +278,30 @@ mod tests {
         let r = resolve("Bad Name", &t, None);
         assert_eq!(r.profile(), None);
         assert!(r.notice().unwrap().contains("tole-default"));
+    }
+}
+
+#[cfg(test)]
+mod trailing_punct_tests {
+    use super::*;
+
+    #[test]
+    fn trailing_punctuation_does_not_break_a_mention() {
+        let m = parse("@reviewer: apakah arsitektur sudah layak rilis?")
+            .expect("a colon after the handle is punctuation, not the name");
+        assert_eq!(m.handle, "reviewer");
+        assert!(m.rest.starts_with("apakah"));
+
+        let all = parse_all("@default tanya @reviewer: kenapa?");
+        assert_eq!(
+            all.iter().map(|m| m.handle.as_str()).collect::<Vec<_>>(),
+            ["default", "reviewer"],
+            "the fold must see both personas even with trailing punctuation"
+        );
+
+        // Mid-token punctuation is still not a handle.
+        assert!(parse("@re:view").is_none());
+        // Emails stay non-mentions.
+        assert!(parse("mail@x.com").is_none());
     }
 }
