@@ -37,7 +37,8 @@ use serde_json::{json, Value};
 use crate::config::ToleAuth;
 use crate::error::ToleError;
 use crate::types::{
-    ApprovalRow, Decision, DecisionAck, EntriesPage, PromptOutcome, SessionOpen, SessionStatus,
+    ApprovalRow, Decision, DecisionAck, DiscussionOpen, DiscussionStatus, EntriesPage,
+    PromptOutcome, SessionOpen, SessionStatus,
 };
 
 /// The operations the gateway needs from `tole serve`. The app is generic over
@@ -45,6 +46,12 @@ use crate::types::{
 pub trait ToleApi: Send + Sync {
     /// `GET /health`.
     fn health(&self) -> impl Future<Output = Result<(), ToleError>> + Send;
+
+    /// `GET /profiles` (tole #1238): the user-config profiles as display
+    /// rows, for `/persona list` and the `/discuss` usage hint. `None`
+    /// means the serve does not expose the route (an older serve) or the
+    /// call failed — the caller degrades to what it knows locally.
+    fn list_profiles(&self) -> impl Future<Output = Option<Vec<serde_json::Value>>> + Send;
 
     /// `POST /sessions` with an optional profile and working directory.
     fn create_session(
@@ -98,6 +105,35 @@ pub trait ToleApi: Send + Sync {
         after: u64,
         limit: u32,
     ) -> impl Future<Output = Result<EntriesPage, ToleError>> + Send;
+
+    /// `POST /discussions`: start one discussion run. The server answers
+    /// `202` with its id at once; the run itself is read with
+    /// [`ToleApi::discussion`].
+    fn start_discussion(
+        &self,
+        question: &str,
+        participants: &[String],
+        criteria: &[String],
+        budget_tokens: u64,
+        max_rounds: Option<u32>,
+    ) -> impl Future<Output = Result<DiscussionOpen, ToleError>> + Send;
+
+    /// `POST /discussions/estimate` (`--dry-run`): validates and prices a
+    /// discussion; writes nothing, calls no model.
+    fn estimate_discussion(
+        &self,
+        question: &str,
+        participants: &[String],
+        criteria: &[String],
+        budget_tokens: u64,
+        max_rounds: Option<u32>,
+    ) -> impl Future<Output = Result<Value, ToleError>> + Send;
+
+    /// `GET /discussions/{id}`.
+    fn discussion(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<DiscussionStatus, ToleError>> + Send;
 }
 
 /// Everything [`HttpToleClient`] needs.
@@ -400,6 +436,22 @@ impl ToleApi for HttpToleClient {
             .map(|_| ())
     }
 
+    async fn list_profiles(&self) -> Option<Vec<serde_json::Value>> {
+        let url = self.url(&["profiles"], &[]);
+        // 404 = an older serve without the route; any other failure is the
+        // serve being down — both degrade to `None`, the local knowledge.
+        match self
+            .send(Method::GET, url, None, self.request_timeout, false)
+            .await
+        {
+            Ok(reply) => {
+                let v: serde_json::Value = serde_json::from_slice(&reply.body).ok()?;
+                v.get("profiles").and_then(|p| p.as_array()).cloned()
+            }
+            Err(_) => None,
+        }
+    }
+
     async fn create_session(
         &self,
         profile: Option<&str>,
@@ -561,6 +613,86 @@ impl ToleApi for HttpToleClient {
         self.json(Method::GET, url, None, self.request_timeout)
             .await
     }
+
+    async fn start_discussion(
+        &self,
+        question: &str,
+        participants: &[String],
+        criteria: &[String],
+        budget_tokens: u64,
+        max_rounds: Option<u32>,
+    ) -> Result<DiscussionOpen, ToleError> {
+        let url = self.url(&["discussions"], &[]);
+        self.json(
+            Method::POST,
+            url,
+            Some(Self::discussion_body(
+                question,
+                participants,
+                criteria,
+                budget_tokens,
+                max_rounds,
+            )),
+            self.request_timeout,
+        )
+        .await
+    }
+
+    async fn estimate_discussion(
+        &self,
+        question: &str,
+        participants: &[String],
+        criteria: &[String],
+        budget_tokens: u64,
+        max_rounds: Option<u32>,
+    ) -> Result<Value, ToleError> {
+        let url = self.url(&["discussions", "estimate"], &[]);
+        self.json(
+            Method::POST,
+            url,
+            Some(Self::discussion_body(
+                question,
+                participants,
+                criteria,
+                budget_tokens,
+                max_rounds,
+            )),
+            self.request_timeout,
+        )
+        .await
+    }
+
+    async fn discussion(&self, id: &str) -> Result<DiscussionStatus, ToleError> {
+        check_id(id)?;
+        let url = self.url(&["discussions", id], &[]);
+        self.json(Method::GET, url, None, self.request_timeout)
+            .await
+    }
+}
+
+impl HttpToleClient {
+    /// The request body shared by `POST /discussions` and its estimate.
+    /// The serve requires 1-12 acceptance criteria (the gate checks them);
+    /// a chat-originated discussion sends the question itself as the one
+    /// criterion unless config overrides it.
+    fn discussion_body(
+        question: &str,
+        participants: &[String],
+        criteria: &[String],
+        budget_tokens: u64,
+        max_rounds: Option<u32>,
+    ) -> Value {
+        let mut body = json!({
+            "question": question,
+            "participants": participants,
+            "criteria": criteria,
+            "budget_tokens": budget_tokens,
+        });
+        if let Some(r) = max_rounds {
+            body["max_rounds"] = json!(r);
+        }
+        body
+    }
 }
 
 #[cfg(test)]
@@ -593,6 +725,21 @@ mod tests {
         let text = format!("{cfg:?}");
         assert!(!text.contains("hunter2") && !text.contains("bob"), "{text}");
         assert!(text.contains("***@127.0.0.1"), "{text}");
+    }
+
+    #[test]
+    fn discussion_body_carries_only_the_given_fields() {
+        let parts = ["reviewer".to_owned(), "security-audit".to_owned()];
+        let crit = ["the question is answered".to_owned()];
+        assert_eq!(
+            HttpToleClient::discussion_body("q?", &parts, &crit, 5000, None),
+            json!({"question": "q?", "participants": ["reviewer", "security-audit"],
+                   "criteria": ["the question is answered"], "budget_tokens": 5000})
+        );
+        assert_eq!(
+            HttpToleClient::discussion_body("q?", &parts, &crit, 1, Some(3))["max_rounds"],
+            json!(3)
+        );
     }
 
     #[test]

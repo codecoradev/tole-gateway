@@ -165,6 +165,41 @@ pub struct Config {
     /// Where the gateway keeps its own state (the chat-to-session index).
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
+    /// The `[gateway]` table: gateway-wide routing options.
+    #[serde(default)]
+    pub gateway: GatewaySection,
+}
+
+/// The `[gateway]` table.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewaySection {
+    /// Mentionable handles and the profile each one routes to (issue #41):
+    /// `handle = "profile-name"`. A message starting with `@handle` opens (or
+    /// resumes) that persona's own session in the chat.
+    #[serde(default)]
+    pub mentions: BTreeMap<String, String>,
+    /// Options of a multi-mention discussion run (issue #45): `[gateway.discussion]`.
+    #[serde(default)]
+    pub discussion: DiscussionSection,
+}
+
+/// The `[gateway.discussion]` table (issue #45): the budget a folded
+/// discussion run gets. Both keys are optional; unset, tole's own defaults
+/// apply (the gateway then sends no value).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscussionSection {
+    /// Token budget of one run, in tole's budget units.
+    #[serde(default)]
+    pub budget_tokens: Option<u64>,
+    /// Most rounds the participants may take.
+    #[serde(default)]
+    pub max_rounds: Option<u32>,
+    /// Acceptance criteria the discussion gate checks (1-12 items). When
+    /// unset, the gateway sends the question itself as the one criterion.
+    #[serde(default)]
+    pub criteria: Option<Vec<String>>,
 }
 
 /// One `[escalation_presets.<name>]` table: a specialist the default
@@ -635,6 +670,32 @@ impl Config {
             p.push("sessions.rollover_hours must be at least 1".into());
         }
         self.validate_notify(&mut p);
+        for (handle, profile) in &self.gateway.mentions {
+            if !valid_profile_name(handle) {
+                p.push(format!(
+                    "gateway.mentions: handle {handle:?} must match [a-z0-9_-]{{1,64}}"
+                ));
+            }
+            if !valid_profile_name(profile) {
+                p.push(format!(
+                    "gateway.mentions.{handle}: profile {profile:?} must match [a-z0-9_-]{{1,64}}"
+                ));
+            }
+        }
+        if self.gateway.discussion.budget_tokens == Some(0) {
+            p.push("gateway.discussion.budget_tokens must be greater than 0".into());
+        }
+        if self.gateway.discussion.max_rounds == Some(0) {
+            p.push("gateway.discussion.max_rounds must be greater than 0".into());
+        }
+        if let Some(c) = &self.gateway.discussion.criteria {
+            if c.is_empty() || c.len() > 12 {
+                p.push(format!(
+                    "gateway.discussion.criteria needs 1 to 12 items, got {}",
+                    c.len()
+                ));
+            }
+        }
         for (name, preset) in &self.escalation_presets {
             if !valid_profile_name(name) {
                 p.push(format!(
@@ -923,7 +984,9 @@ fn is_loopback(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn valid_profile_name(n: &str) -> bool {
+/// The name rule one level up: mentions and profile names share it (issue
+/// #53 uses it for `/persona use` and `/discuss` names).
+pub fn valid_profile_name(n: &str) -> bool {
     (1..=64).contains(&n.len())
         && n.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
@@ -1195,6 +1258,50 @@ mod tests {
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(p[0].contains("escalation_presets.empty.handles"), "{p:?}");
         assert!(toml::from_str::<Config>("[escalation_presets.x]\nhandler = 1\n").is_err());
+    }
+    #[test]
+    fn mention_handles_parse_and_follow_the_profile_name_rule() {
+        assert!(cfg("").gateway.mentions.is_empty());
+        let c = cfg(
+            "[gateway.mentions]\nmarket-research = \"market-research\"\nreviewer = \"review\"\n",
+        );
+        c.validate().unwrap();
+        assert_eq!(c.gateway.mentions["market-research"], "market-research");
+        assert_eq!(c.gateway.mentions["reviewer"], "review");
+        // The handle and the profile follow the profile name rule, each
+        // reported on its own line.
+        let p = problems("[gateway.mentions]\n\"Bad Name\" = \"ok\"\n");
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].contains("Bad Name") && p[0].contains("handle"),
+            "{p:?}"
+        );
+        let p = problems("[gateway.mentions]\nok = \"Bad Name\"\n");
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].contains("gateway.mentions.ok") && p[0].contains("profile"),
+            "{p:?}"
+        );
+        let p = problems("[gateway.mentions]\n\"Bad\" = \"Worse\"\n");
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(toml::from_str::<Config>("[gateway.mentions]\nx = 1\n").is_err());
+        assert!(toml::from_str::<Config>("[gateway]\nother = 1\n").is_err());
+    }
+
+    #[test]
+    fn discussion_options_are_optional_and_positive() {
+        let c = cfg("");
+        assert_eq!(c.gateway.discussion, DiscussionSection::default());
+        c.validate().unwrap();
+        let c = cfg("[gateway.discussion]\nbudget_tokens = 20000\nmax_rounds = 4\n");
+        assert_eq!(c.gateway.discussion.budget_tokens, Some(20000));
+        assert_eq!(c.gateway.discussion.max_rounds, Some(4));
+        c.validate().unwrap();
+        let p = problems("[gateway.discussion]\nbudget_tokens = 0\nmax_rounds = 0\n");
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(p[0].contains("gateway.discussion.budget_tokens"), "{p:?}");
+        assert!(p[1].contains("gateway.discussion.max_rounds"), "{p:?}");
+        assert!(toml::from_str::<Config>("[gateway.discussion]\nother = 1\n").is_err());
     }
 
     #[test]
