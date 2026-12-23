@@ -21,10 +21,45 @@ jobs:
     # Large diffs need ~16 min of review; keep the job limit generous.
     timeout-minutes: 40
     steps:
+      # Dependabot PRs cannot read the repository secrets, so the LLM review
+      # below fails them by design ("a skipped review is not a pass"). That
+      # would leave every dependency bump permanently red. Dependency-only
+      # PRs instead get a deterministic review (no LLM, no secrets needed):
+      # the same embedded rules, verdict parsed from the JSON, still a hard
+      # fail when it finds issues. The classification runs on the BASE
+      # checkout and only lists filenames, so it never executes PR code.
+      - name: Classify the pull request (dependency-only or code)
+        id: classify
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.base_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide whether the diff is dependency-only
+        id: deps
+        run: |
+          git fetch --quiet origin "$GITHUB_SHA"
+          base_sha=$(git merge-base "origin/$GITHUB_BASE_REF" "$GITHUB_SHA")
+          files=$(git diff --name-only "$base_sha" "$GITHUB_SHA")
+          deps=true
+          count=0
+          for f in $files; do
+            count=$((count+1))
+            case "$f" in
+              Cargo.toml|Cargo.lock|*/Cargo.toml|*/Cargo.lock|\
+              .github/workflows/*|package.json|package-lock.json) ;;
+              *) deps=false; echo "non-dependency file: $f" ;;
+            esac
+          done
+          if [ "$count" -eq 0 ]; then deps=false; fi
+          echo "deps_only=$deps" >> "$GITHUB_OUTPUT"
+          echo "changed files: $count; dependency-only: $deps"
+
       # A PR-supplied .cora.yaml could set provider.base_url; CORA_BASE_URL
       # always takes precedence over project config, so the endpoint comes
       # from the repository secrets or variables only.
       - name: Require the review credentials
+        if: steps.deps.outputs.deps_only != 'true'
         env:
           CORA_API_KEY: ${{ secrets.CORA_API_KEY }}
           CORA_BASE_URL: ${{ secrets.CORA_BASE_URL || vars.CORA_BASE_URL }}
@@ -44,6 +79,7 @@ jobs:
       # passed to this step. GitHub masks secret values in logs, so store
       # CORA_BASE_URL and CORA_MODEL as repository VARIABLES to see them.
       - name: Show the review endpoint and model
+        if: steps.deps.outputs.deps_only != 'true'
         env:
           BASE_URL: ${{ secrets.CORA_BASE_URL || vars.CORA_BASE_URL }}
           MODEL: ${{ secrets.CORA_MODEL || vars.CORA_MODEL }}
@@ -64,7 +100,29 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # Dependency-only PRs: the deterministic gate. Installs the cora
+      # release binary, runs the embedded rules without any LLM, and fails
+      # the job on findings (the check must be a real gate, not a pass-by-
+      # default). A download or run failure fails the job loudly.
+      - name: Deterministic review for dependency-only PRs
+        if: steps.deps.outputs.deps_only == 'true'
+        run: |
+          set -euo pipefail
+          asset="cora-x86_64-unknown-linux-gnu"
+          ver=$(curl -fsSL "https://api.github.com/repos/codecoradev/cora-code/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+          test -n "$ver" || { echo "::error::could not resolve the latest cora release"; exit 1; }
+          curl -fsSL -o cora.tar.gz "https://github.com/codecoradev/cora-code/releases/download/${ver}/${asset}-v${ver#v}.tar.gz" \
+            || curl -fsSL -o cora.tar.gz "https://github.com/codecoradev/cora-code/releases/download/${ver}/${asset}.tar.gz"
+          mkdir -p cora-bin && tar -xzf cora.tar.gz -C cora-bin
+          bin=$(find cora-bin -type f -name cora | head -1)
+          test -n "$bin" || { echo "::error::cora binary not found in the release asset"; exit 1; }
+          chmod +x "$bin"
+          "$bin" --version
+          "$bin" scan --no-llm --format json > cora-scan.json || true
+          python3 .github/scripts/dep_scan_gate.py
+
       - name: Run Cora AI Code Review
+        if: steps.deps.outputs.deps_only != 'true'
         uses: codecoradev/cora-review-action@v1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}

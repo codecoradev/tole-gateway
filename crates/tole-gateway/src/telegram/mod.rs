@@ -92,6 +92,8 @@ impl TelegramAdapter {
             {"command": "new", "description": "Start a new session"},
             {"command": "cancel", "description": "Cancel the running turn"},
             {"command": "status", "description": "Show the session status"},
+            {"command": "persona", "description": "List, select or clear the chat's persona"},
+            {"command": "discuss", "description": "Start a discussion between personas"},
             {"command": "help", "description": "Show help"},
         ]});
         self.api
@@ -172,7 +174,7 @@ impl TelegramAdapter {
 }
 
 fn split_or_placeholder(text: &str) -> Vec<String> {
-    let parts = render::split_message(text);
+    let parts = render::split(text);
     if parts.is_empty() {
         vec!["(empty message)".to_string()]
     } else {
@@ -236,7 +238,7 @@ impl ChatPort for TelegramAdapter {
         let text = if text.trim().is_empty() {
             "(empty message)".to_string()
         } else {
-            render::truncate_one(text)
+            render::truncate(text)
         };
         let body = json!({
             "chat_id": message.chat.0,
