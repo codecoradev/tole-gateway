@@ -99,3 +99,21 @@ a user name or password (the `user:password@` part before the host); use the tok
 keys instead.
 
 Secrets are never printed: errors and `Debug` output show `***` or omit them.
+
+### `gateway.mentions`
+
+Mapping table for mention routing (issue #41): `handle = "profile-name"`.
+A message starting with `@handle` routes to a durable persona session under
+that profile. Handles with no entry use the handle itself as the profile
+name; when serve refuses it, the gateway falls back to the configured
+fallback profile and says so in the reply. Names follow the profile name
+rule.
+
+### `gateway.discussion`
+
+Options of a multi-mention discussion run (issue #45): `budget_tokens` and
+`max_rounds`, both optional positive integers; `criteria`, optional, a list
+of 1-12 acceptance criteria the discussion gate checks — when unset, the
+gateway sends the question itself as the single criterion. When a message
+mentions two or more personas, the gateway starts ONE discussion with those
+participants and these limits; values left unset are decided by serve.

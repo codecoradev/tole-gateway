@@ -40,6 +40,11 @@
 //! - Failures: `fail(method, path, status, error_text)` makes that exact route
 //!   (decoded path, no query) answer the given status and `{"error": text}`;
 //!   `fail_with_body(...)` sends a raw body; `clear_failures()` removes them.
+//! - Discussions (issue #45): `POST /discussions` answers `202 {"id": "dis-N"}`
+//!   (a missing `question` or a non-array `participants` is a 400);
+//!   `POST /discussions/estimate` answers an `estimatedTokens` guess;
+//!   `GET /discussions/{id}` answers `running` until
+//!   `set_discussion_answer(value)` says otherwise (an unknown id is a 404).
 //! - Log: `requests()` returns every request as a `LoggedRequest` with the
 //!   method, raw path and query, the auth scheme seen (never the secret
 //!   value) and the JSON body. `last_request()`, `requests_to(path)`.
@@ -121,7 +126,8 @@ enum Credential {
     Basic(String, String),
 }
 
-#[derive(Default)]
+// `Default` is implemented by hand: `discussion_answer` starts as a real
+// running-discussion body, not `Value::Null`.
 struct Inner {
     credential: Option<Credential>,
     prompts: VecDeque<PromptStep>,
@@ -131,7 +137,7 @@ struct Inner {
     dormant: HashMap<String, Vec<Value>>,
     /// A prompt to an unknown session answers the real server's 500.
     unknown_prompt_500: bool,
-    failures: Vec<(String, String, u16, String)>,
+    failures: Vec<(String, String, u16, String, bool)>,
     /// The next decision is applied and then answered with a 500 (an ambiguous
     /// failure: the verdict took effect, its audit write did not).
     apply_then_fail: bool,
@@ -143,6 +149,41 @@ struct Inner {
     next_session: u64,
     /// Sessions whose status reports a running turn.
     busy: Vec<String>,
+    /// Discussions started with `POST /discussions`: id -> `GET` answer.
+    discussions: HashMap<String, Value>,
+    next_discussion: u64,
+    /// The answer `GET /discussions/{id}` gives (a running discussion).
+    discussion_answer: Value,
+    /// `GET /profiles` answer rows (tole #1238); `None` = the route 404s
+    /// (an older serve).
+    profiles: Option<Vec<Value>>,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            credential: None,
+            prompts: VecDeque::new(),
+            approvals: Vec::new(),
+            sessions: HashMap::new(),
+            dormant: HashMap::new(),
+            unknown_prompt_500: false,
+            failures: Vec::new(),
+            apply_then_fail: false,
+            audit_pending: Vec::new(),
+            decisions: Vec::new(),
+            log: Vec::new(),
+            next_session: 0,
+            busy: Vec::new(),
+            discussions: HashMap::new(),
+            next_discussion: 0,
+            discussion_answer: json!({
+                "id": "dis-?", "state": "running", "outcome": null,
+                "rounds": [], "report": null, "tokensUsed": 0, "budgetTokens": 0
+            }),
+            profiles: None,
+        }
+    }
 }
 
 type Shared = Arc<Mutex<Inner>>;
@@ -214,6 +255,11 @@ impl FakeTole {
                 .collect();
             s.sessions.insert(id.to_string(), entries);
         });
+    }
+
+    /// Set the `GET /profiles` rows (`None` = the route 404s).
+    pub fn set_profiles(&self, rows: Option<Vec<Value>>) {
+        self.with(|s| s.profiles = rows);
     }
 
     /// Answer a prompt to an unknown session like the real server: `500`.
@@ -314,7 +360,7 @@ impl FakeTole {
         self.with(|s| s.decisions.clone())
     }
 
-    /// Make `method path` (decoded path, no query) answer `status {"error": text}`.
+    /// Make `method path` (decoded path, no query) answer `status {"error": error_text}`.
     pub fn fail(&self, method: &str, path: &str, status: u16, error_text: &str) {
         self.fail_with_body(
             method,
@@ -328,7 +374,22 @@ impl FakeTole {
     pub fn fail_with_body(&self, method: &str, path: &str, status: u16, body: &str) {
         self.with(|s| {
             s.failures
-                .push((method.into(), path.into(), status, body.into()))
+                .push((method.into(), path.into(), status, body.into(), false))
+        });
+    }
+
+    /// Like [`FakeTole::fail`] but the route fails exactly once: the first
+    /// request consumes it and the next one routes normally (issue #41: the
+    /// missing-profile fallback re-opens the session and must succeed).
+    pub fn fail_once(&self, method: &str, path: &str, status: u16, error_text: &str) {
+        self.with(|s| {
+            s.failures.push((
+                method.into(),
+                path.into(),
+                status,
+                json!({ "error": error_text }).to_string(),
+                true,
+            ))
         });
     }
 
@@ -347,6 +408,18 @@ impl FakeTole {
     /// Requests whose raw path equals `path`.
     pub fn requests_to(&self, path: &str) -> Vec<LoggedRequest> {
         self.with(|s| s.log.iter().filter(|r| r.path == path).cloned().collect())
+    }
+
+    /// The answer `GET /discussions/{id}` gives from now on, for example
+    /// `{"id": "dis-1", "state": "closed", "outcome": {"report": "..."}}`.
+    /// Every started discussion is answered with it (the last one set wins).
+    pub fn set_discussion_answer(&self, answer: Value) {
+        self.with(|s| {
+            s.discussion_answer = answer.clone();
+            for a in s.discussions.values_mut() {
+                *a = answer.clone();
+            }
+        });
     }
 }
 
@@ -466,12 +539,16 @@ async fn handle(State(state): State<Shared>, req: Request) -> Response {
         if raw_path != "/health" && !auth_ok {
             return json_response(401, json!({"error": "unauthorized"}));
         }
-        if let Some((_, _, status, body)) = s
+        if let Some(pos) = s
             .failures
             .iter()
-            .find(|(m, p, _, _)| *m == method && (*p == decoded_path || *p == raw_path))
+            .position(|(m, p, ..)| *m == method && (*p == decoded_path || *p == raw_path))
         {
-            return raw_response(*status, body.clone());
+            let (_, _, status, body, once) = s.failures[pos].clone();
+            if once {
+                s.failures.remove(pos);
+            }
+            return raw_response(status, body);
         }
         route(&mut s, &method, &segments, &query, &body_json)
     };
@@ -494,6 +571,11 @@ fn route(s: &mut Inner, method: &str, seg: &[String], query: &str, body: &Value)
     let seg: Vec<&str> = seg.iter().map(String::as_str).collect();
     match (method, seg.as_slice()) {
         ("GET", ["health"]) => Routed::Now(200, json!({"status": "ok"})),
+        ("GET", ["profiles"]) => match &s.profiles {
+            Some(rows) => Routed::Now(200, json!({"profiles": rows})),
+            // An older serve: no route at all.
+            None => Routed::Now(404, json!({"error": "no such route"})),
+        },
         ("POST", ["sessions"]) => {
             let cwd = body
                 .get("cwd")
@@ -580,6 +662,30 @@ fn route(s: &mut Inner, method: &str, seg: &[String], query: &str, body: &Value)
                 not_found("unknown session")
             }
         }
+        ("POST", ["discussions"]) => {
+            if body.get("question").and_then(Value::as_str).is_none() {
+                return Routed::Now(400, json!({"error": "question must be a string"}));
+            }
+            if body.get("participants").and_then(Value::as_array).is_none() {
+                return Routed::Now(
+                    400,
+                    json!({"error": "participants must be an array of strings"}),
+                );
+            }
+            s.next_discussion += 1;
+            let id = format!("dis-{}", s.next_discussion);
+            s.discussions
+                .insert(id.clone(), s.discussion_answer.clone());
+            Routed::Now(202, json!({ "id": id }))
+        }
+        ("POST", ["discussions", "estimate"]) => Routed::Now(
+            200,
+            json!({ "estimatedTokens": 1000 * body["participants"].as_array().map_or(1, Vec::len) }),
+        ),
+        ("GET", ["discussions", id]) => match s.discussions.get(*id) {
+            Some(a) => Routed::Now(200, a.clone()),
+            None => not_found("no such discussion"),
+        },
         ("GET", ["approvals"]) => {
             let session = query_param(query, "session");
             let list: Vec<&Value> = s
