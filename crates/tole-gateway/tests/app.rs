@@ -307,6 +307,93 @@ async fn after_a_restart_with_the_log_gone_a_new_session_starts() {
 }
 
 #[tokio::test]
+async fn every_routing_decision_logs_one_route_line() {
+    use std::sync::Mutex as StdMutex;
+    use tracing_subscriber::layer::SubscriberExt;
+    let lines: Arc<StdMutex<Vec<String>>> = Arc::default();
+    let sink = Arc::clone(&lines);
+    let layer = tracing_subscriber::fmt::layer()
+        .without_time()
+        .with_level(false)
+        .with_target(false)
+        .with_ansi(false)
+        .with_writer(move || Capture(sink.clone()));
+    let r = rig_with(&[OWNER], |s| s.default_profile = Some("someone".into())).await;
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+    r.app.handle(msg(OWNER, OWNER, "one")).await;
+    r.app.handle(msg(OWNER, OWNER, "two")).await;
+    // The route events are emitted from the session plumbing that may finish
+    // a tick after handle() returns, and set_default is thread-scoped; poll
+    // briefly instead of asserting on one snapshot (the CI runner once read
+    // zero lines).
+    let mut routes: Vec<String> = Vec::new();
+    for _ in 0..600 {
+        let got = lines.lock().unwrap().clone();
+        routes = got
+            .iter()
+            .filter(|l| l.starts_with("route: "))
+            .cloned()
+            .collect();
+        if routes.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(routes.len(), 2, "{routes:?}");
+    assert!(routes[0].contains("state=new reason=first"), "{routes:?}");
+    assert!(
+        routes[1].contains("state=resumed reason=first"),
+        "{routes:?}"
+    );
+    for l in &routes {
+        assert!(
+            l.contains("fallback=true profile=someone") && l.contains("session=srv-1"),
+            "{l:?}"
+        );
+    }
+    let got = lines.lock().unwrap().clone();
+    assert!(!got.iter().any(|l| l.contains("new session")), "{got:?}");
+}
+
+#[tokio::test]
+async fn an_explicit_profile_wins_over_the_default_profile() {
+    let r = rig_with(&[OWNER], |s| {
+        s.profile = Some("main".into());
+        s.default_profile = Some("someone".into());
+    })
+    .await;
+    r.app.handle(msg(OWNER, OWNER, "hi")).await;
+    let posts = r.tole.requests_to("/sessions");
+    assert_eq!(posts[0].body["profile"], "main");
+}
+
+#[tokio::test]
+async fn the_default_profile_is_sent_when_no_profile_is_set() {
+    let r = rig_with(&[OWNER], |s| s.default_profile = Some("someone".into())).await;
+    r.app.handle(msg(OWNER, OWNER, "hi")).await;
+    assert_eq!(
+        r.tole.requests_to("/sessions")[0].body["profile"],
+        "someone"
+    );
+}
+
+/// Collects formatted log lines in memory.
+struct Capture(Arc<Mutex<Vec<String>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let s = String::from_utf8_lossy(buf).trim_end().to_owned();
+        if !s.is_empty() {
+            self.0.lock().unwrap().push(s);
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
 async fn the_session_rolls_over_after_four_idle_hours_only() {
     let r = rig(&[OWNER]).await;
     r.app.handle(msg(OWNER, OWNER, "one")).await;
@@ -1460,4 +1547,773 @@ async fn laya_guard_fails_open_on_http_error_malformed_and_timeout() {
     );
     assert_eq!(r.tole.requests_to("/sessions/srv-1/prompt").len(), 3);
     handle.join().unwrap();
+}
+
+// === Escalation suggestions (issue #39) ===
+
+async fn suggestion_rig(presets: &str) -> Rig {
+    rig_with(&[OWNER], |s| {
+        s.default_profile = Some("default".into());
+        let cfg: tole_gateway::config::Config =
+            toml::from_str(&format!("{}\n{presets}", "[tole]\nprofile = \"default\"\n"))
+                .expect("preset toml");
+        s.escalation_presets = cfg.escalation_presets;
+    })
+    .await
+}
+
+const PRICING_PROPOSAL: &str = "The question is about pricing.\nescalate: topic=pricing; rationale=the question needs the pricing view; preset=reviewer; budget=400000";
+
+#[tokio::test]
+async fn an_escalation_suggestion_is_text_and_buttons_until_accepted() {
+    let r = suggestion_rig(
+        "[escalation_presets.reviewer]\nhandles = [\"reviewer\"]\nbudget = 500000\n",
+    )
+    .await;
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some(PRICING_PROPOSAL)));
+    r.app.handle(msg(OWNER, OWNER, "how much is it?")).await;
+    wait_until("the suggestion buttons", || {
+        !r.tg.sent_messages().is_empty()
+    })
+    .await;
+
+    let last = texts(&r.tg).last().unwrap().clone();
+    assert!(last.contains("Escalation suggested"), "{last:?}");
+    assert!(last.contains("reviewer"), "{last:?}");
+    assert!(
+        last.contains("the question needs the pricing view"),
+        "{last:?}"
+    );
+    assert!(last.contains("Preset: reviewer"), "{last:?}");
+    // The preset's budget wins; the proposal's number is ignored by design.
+    assert!(last.contains("Budget estimate: 500000"), "{last:?}");
+    assert!(
+        last.contains("Nothing opens until you press Accept."),
+        "{last:?}"
+    );
+
+    // HITL: no specialist session exists before the tap.
+    assert_eq!(post_sessions(&r.tole), 1, "only the fallback session");
+    assert_no_secrets(&r);
+}
+
+#[tokio::test]
+async fn accepting_a_suggestion_opens_the_specialist_session() {
+    let r = suggestion_rig(
+        "[escalation_presets.reviewer]\nhandles = [\"reviewer\"]\nbudget = 500000\n",
+    )
+    .await;
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some(PRICING_PROPOSAL)));
+    r.app.handle(msg(OWNER, OWNER, "how much is it?")).await;
+    wait_until("the suggestion buttons", || {
+        !r.tg.sent_messages().is_empty()
+    })
+    .await;
+
+    let accept = button(&r.tg, 0);
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("specialist ready")));
+    r.app.handle(press(OWNER, OWNER, &accept)).await;
+    wait_until("the specialist session", || post_sessions(&r.tole) == 2).await;
+
+    let posts = r
+        .tole
+        .requests()
+        .into_iter()
+        .filter(|q| q.method == "POST" && q.path == "/sessions")
+        .collect::<Vec<_>>();
+    assert_eq!(posts[1].body["profile"], "reviewer", "the preset names it");
+    assert_eq!(
+        texts(&r.tg).last().unwrap(),
+        "Escalation accepted: the specialist session is open. Send your message."
+    );
+    assert_no_secrets(&r);
+}
+
+#[tokio::test]
+async fn dismissing_clears_the_suggestion_and_the_topic_stays_dismissed() {
+    let r = suggestion_rig(
+        "[escalation_presets.reviewer]\nhandles = [\"reviewer\"]\nbudget = 500000\n",
+    )
+    .await;
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some(PRICING_PROPOSAL)));
+    r.app.handle(msg(OWNER, OWNER, "how much is it?")).await;
+    wait_until("the suggestion buttons", || {
+        !r.tg.sent_messages().is_empty()
+    })
+    .await;
+
+    let dismiss = button(&r.tg, 1);
+    r.app.handle(press(OWNER, OWNER, &dismiss)).await;
+    // Dismissal is silent to the chat and logged; the state is cleared inline
+    // by the press handler, so the follow-up proposal can be asserted at once.
+
+    // The same topic again: suppressed, no second suggestion.
+    let buttons_before =
+        r.tg.sent_messages()
+            .iter()
+            .filter(|m| m["reply_markup"]["inline_keyboard"].is_array())
+            .count();
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some(PRICING_PROPOSAL)));
+    r.app.handle(msg(OWNER, OWNER, "asked again")).await;
+    wait_until("the second reply", || texts(&r.tg).len() > 2).await;
+    let buttons_after =
+        r.tg.sent_messages()
+            .iter()
+            .filter(|m| m["reply_markup"]["inline_keyboard"].is_array())
+            .count();
+    assert_eq!(buttons_before, buttons_after, "no new suggestion");
+    assert_eq!(post_sessions(&r.tole), 1, "nothing opened on a dismissal");
+}
+
+#[tokio::test]
+async fn an_open_suggestion_blocks_a_second_one() {
+    let r = suggestion_rig(
+        "[escalation_presets.reviewer]\nhandles = [\"reviewer\"]\nbudget = 500000\n",
+    )
+    .await;
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some(PRICING_PROPOSAL)));
+    r.app.handle(msg(OWNER, OWNER, "how much is it?")).await;
+    wait_until("the suggestion buttons", || {
+        !r.tg.sent_messages().is_empty()
+    })
+    .await;
+
+    // A different topic while one is open: AlreadyOpen, no second buttons.
+    let other = "Also needs research.\nescalate: topic=research; handles=@scout; rationale=needs a scout; budget=200000";
+    let buttons_before =
+        r.tg.sent_messages()
+            .iter()
+            .filter(|m| m["reply_markup"]["inline_keyboard"].is_array())
+            .count();
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some(other)));
+    r.app.handle(msg(OWNER, OWNER, "and this one?")).await;
+    wait_until("the second reply", || texts(&r.tg).len() > 2).await;
+    let buttons_after =
+        r.tg.sent_messages()
+            .iter()
+            .filter(|m| m["reply_markup"]["inline_keyboard"].is_array())
+            .count();
+    assert_eq!(buttons_before, buttons_after, "one open suggestion max");
+}
+
+#[tokio::test]
+async fn an_unknown_preset_produces_no_suggestion() {
+    let r = suggestion_rig(
+        "[escalation_presets.reviewer]\nhandles = [\"reviewer\"]\nbudget = 500000\n",
+    )
+    .await;
+    let bogus = "Needs help.\nescalate: topic=ghost; rationale=nobody; preset=ghost; budget=1";
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some(bogus)));
+    r.app.handle(msg(OWNER, OWNER, "help")).await;
+    wait_until("the plain reply", || !texts(&r.tg).is_empty()).await;
+
+    assert!(
+        !texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("Escalation suggested")),
+        "an unknown preset is never suggested"
+    );
+    assert!(
+        !r.tg
+            .sent_messages()
+            .iter()
+            .any(|m| m["reply_markup"]["inline_keyboard"].is_array()),
+        "no buttons without a valid preset"
+    );
+}
+
+// === Mention routing, slice A (issue #41) ===
+
+#[tokio::test]
+async fn a_mention_routes_to_a_durable_persona_session() {
+    let r = rig(&[OWNER]).await;
+
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("persona answer 1")));
+    r.app
+        .handle(msg(OWNER, OWNER, "@tester check the market"))
+        .await;
+    wait_until("the persona session", || post_sessions(&r.tole) == 1).await;
+    assert_eq!(
+        r.tole
+            .requests()
+            .into_iter()
+            .filter(|q| q.method == "POST" && q.path == "/sessions")
+            .collect::<Vec<_>>()[0]
+            .body["profile"],
+        "tester",
+        "identity mapping: the handle names the profile"
+    );
+
+    // A second mention of the same persona: the same session, no new open.
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("persona answer 2")));
+    r.app.handle(msg(OWNER, OWNER, "@tester and again")).await;
+    wait_until("the second answer", || texts(&r.tg).len() > 1).await;
+    assert_eq!(post_sessions(&r.tole), 1, "the persona session is durable");
+    assert_eq!(texts(&r.tg).last().unwrap(), "persona answer 2");
+}
+
+#[tokio::test]
+async fn an_explicit_mentions_entry_overrides_identity() {
+    let r = rig_with(&[OWNER], |s| {
+        s.mentions.insert("tester".into(), "specialist".into());
+    })
+    .await;
+
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("specialist here")));
+    r.app.handle(msg(OWNER, OWNER, "@tester hello")).await;
+    wait_until("the specialist session", || post_sessions(&r.tole) == 1).await;
+    let posts = r
+        .tole
+        .requests()
+        .into_iter()
+        .filter(|q| q.method == "POST" && q.path == "/sessions")
+        .collect::<Vec<_>>();
+    assert_eq!(posts[0].body["profile"], "specialist", "explicit wins");
+}
+
+#[tokio::test]
+async fn an_unknown_persona_profile_falls_back_with_a_notice() {
+    let r = rig_with(&[OWNER], |s| {
+        s.default_profile = Some("default".into());
+    })
+    .await;
+    // Serve has no profile named `ghost`: the first open fails, the gateway
+    // falls back to the fallback profile and re-opens, saying so.
+    r.tole
+        .fail_once("POST", "/sessions", 400, "unknown profile: ghost");
+
+    r.app.handle(msg(OWNER, OWNER, "@ghost do the thing")).await;
+    wait_until("the failed open and the fallback open", || {
+        post_sessions(&r.tole) >= 2
+    })
+    .await;
+    let posts = r
+        .tole
+        .requests()
+        .into_iter()
+        .filter(|q| q.method == "POST" && q.path == "/sessions")
+        .collect::<Vec<_>>();
+    assert_eq!(posts.len(), 2, "the failed open, then the fallback open");
+    assert_eq!(posts[0].body["profile"], "ghost", "identity first");
+    assert_eq!(
+        posts[1].body["profile"], "default",
+        "the fallback profile is used"
+    );
+    let said = texts(&r.tg).join("\n");
+    assert!(
+        said.contains("no profile for @ghost"),
+        "the notice names the handle: {said:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_persona_approval_surfaces_in_the_origin_chat() {
+    let r = rig(&[OWNER]).await;
+
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("persona ready")));
+    r.app.handle(msg(OWNER, OWNER, "@tester do it")).await;
+    wait_until("the persona session", || post_sessions(&r.tole) == 1).await;
+
+    script_approval(&r.tole, "apr-1");
+    r.app
+        .handle(msg(OWNER, OWNER, "@tester run the write"))
+        .await;
+
+    let all = texts(&r.tg);
+    assert!(
+        all.iter()
+            .any(|t| t.contains("write notes.md") || t.contains("write_file")),
+        "the approval surfaces in the origin chat: {all:?}"
+    );
+    let allow = button(&r.tg, 0);
+
+    let app = Arc::clone(&r.app);
+    let task = tokio::spawn(async move { app.handle(press(OWNER, OWNER, &allow)).await });
+    wait_until("the decision", || !r.tole.decisions().is_empty()).await;
+    r.tole
+        .add_message("srv-1", "assistant", "done after approval");
+    task.await.unwrap();
+
+    assert_eq!(
+        r.tole.decisions(),
+        vec![("apr-1".to_owned(), "allow".to_owned())]
+    );
+    assert_eq!(texts(&r.tg).last().unwrap(), "done after approval");
+    assert_no_secrets(&r);
+}
+
+// === Multi-mention fold into ONE discussion run (issue #45) ===
+
+#[tokio::test]
+async fn two_mentions_fold_into_one_discussion_run() {
+    let r = rig_with(&[OWNER], |s| {
+        s.discussion_budget_tokens = Some(5000);
+        s.discussion_max_rounds = Some(2);
+    })
+    .await;
+    // The discussion closes before the first status poll.
+    r.tole.set_discussion_answer(json!({
+        "id": "dis-1", "state": "closed",
+        "outcome": {"report": "use postgres"}
+    }));
+
+    r.app
+        .handle(msg(OWNER, OWNER, "@tester ask @reviewer which db"))
+        .await;
+    wait_until("the fold line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("Discussing with @tester, @reviewer"))
+    })
+    .await;
+    wait_until("the closed report", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("closed") && t.contains("use postgres"))
+    })
+    .await;
+
+    let starts = r.tole.requests_to("/discussions");
+    assert_eq!(
+        starts.iter().filter(|q| q.method == "POST").count(),
+        1,
+        "exactly ONE discussion run"
+    );
+    assert_eq!(
+        starts[0].body,
+        json!({"question": "ask which db",
+               "participants": ["tester", "reviewer"],
+               "criteria": ["ask which db"],
+               "budget_tokens": 5000, "max_rounds": 2})
+    );
+    assert_no_secrets(&r);
+}
+
+#[tokio::test]
+async fn config_criteria_override_reaches_the_discussion_body() {
+    let r = rig_with(&[OWNER], |s| {
+        s.discussion_criteria = Some(vec!["release verdict".into(), "risk list".into()]);
+    })
+    .await;
+    r.tole.set_discussion_answer(json!({
+        "id": "dis-1", "state": "closed",
+        "outcome": {"report": "go"}
+    }));
+
+    r.app
+        .handle(msg(OWNER, OWNER, "@tester ask @reviewer which db"))
+        .await;
+    wait_until("the closed report", || {
+        texts(&r.tg).iter().any(|t| t.contains("go"))
+    })
+    .await;
+
+    let starts = r.tole.requests_to("/discussions");
+    assert_eq!(
+        starts.iter().filter(|q| q.method == "POST").count(),
+        1,
+        "exactly ONE discussion run"
+    );
+    assert_eq!(
+        starts[0].body["criteria"],
+        json!(["release verdict", "risk list"]),
+        "the config override wins over the question-as-criterion default"
+    );
+    assert_no_secrets(&r);
+}
+
+#[tokio::test]
+async fn a_single_mention_starts_no_discussion() {
+    let r = rig(&[OWNER]).await;
+
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("persona answer")));
+    r.app.handle(msg(OWNER, OWNER, "@tester hello")).await;
+    wait_until("the persona answer", || {
+        texts(&r.tg)
+            .last()
+            .is_some_and(|t| t.contains("persona answer"))
+    })
+    .await;
+
+    assert!(
+        r.tole.requests_to("/discussions").is_empty(),
+        "one handle keeps the persona-session path"
+    );
+    assert_no_secrets(&r);
+}
+
+#[tokio::test]
+async fn a_failed_discussion_start_is_reported_and_never_retried() {
+    let r = rig(&[OWNER]).await;
+    r.tole.fail("POST", "/discussions", 400, "bad budget");
+
+    r.app
+        .handle(msg(OWNER, OWNER, "@tester ask @reviewer which db"))
+        .await;
+    wait_until("the failure line", || {
+        texts(&r.tg).iter().any(|t| t.contains("could not start"))
+    })
+    .await;
+
+    let starts = r.tole.requests_to("/discussions");
+    assert_eq!(
+        starts.iter().filter(|q| q.method == "POST").count(),
+        1,
+        "one attempt, no retry storm"
+    );
+    let said = texts(&r.tg).join("\n");
+    assert!(said.contains("tester,reviewer"), "{said:?}");
+    assert_no_secrets(&r);
+}
+
+// Persona slash commands (issue #53, owner decision: Telegram interaction
+// is slash-command based).
+
+#[tokio::test]
+async fn persona_list_shows_the_explicit_mappings_and_the_active_one() {
+    let r = rig_with(&[OWNER], |s| {
+        s.mentions.insert("tester".into(), "specialist".into());
+    })
+    .await;
+
+    r.app.handle(msg(OWNER, OWNER, "/persona list")).await;
+    wait_until("the persona list", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("@tester → specialist"))
+    })
+    .await;
+
+    // Selecting a persona marks it active on the next list.
+    r.app.handle(msg(OWNER, OWNER, "/persona use tester")).await;
+    wait_until("the use confirmation", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("@tester is the default for this chat"))
+    })
+    .await;
+    r.app.handle(msg(OWNER, OWNER, "/persona list")).await;
+    wait_until("the active marker", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("@tester → specialist (active)"))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn persona_use_routes_plain_messages_to_that_personas_session() {
+    let r = rig(&[OWNER]).await;
+
+    r.app.handle(msg(OWNER, OWNER, "/persona use tester")).await;
+    wait_until("the use confirmation", || !texts(&r.tg).is_empty()).await;
+
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("persona answer")));
+    // A PLAIN message (no @) now routes to the persona session.
+    r.app.handle(msg(OWNER, OWNER, "plain hello")).await;
+    wait_until("the persona session", || post_sessions(&r.tole) == 1).await;
+    assert_eq!(
+        r.tole
+            .requests()
+            .into_iter()
+            .filter(|q| q.method == "POST" && q.path == "/sessions")
+            .collect::<Vec<_>>()[0]
+            .body["profile"],
+        "tester",
+        "the active persona routes without an @ mention"
+    );
+    wait_until("the persona answer", || {
+        texts(&r.tg).iter().any(|t| t == "persona answer")
+    })
+    .await;
+
+    // /persona reset returns to the default routing: a plain message opens
+    // the fallback/default session again.
+    r.app.handle(msg(OWNER, OWNER, "/persona reset")).await;
+    wait_until("the reset line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("default routing is back"))
+    })
+    .await;
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("default answer")));
+    r.app.handle(msg(OWNER, OWNER, "plain again")).await;
+    wait_until("a second session opens", || post_sessions(&r.tole) == 2).await;
+}
+
+#[tokio::test]
+async fn persona_use_of_an_unknown_name_refuses_without_a_session() {
+    let r = rig(&[OWNER]).await;
+
+    r.app.handle(msg(OWNER, OWNER, "/persona use ghost")).await;
+    wait_until("the refusal notice", || {
+        texts(&r.tg).iter().any(|t| t.contains("ghost"))
+    })
+    .await;
+    assert_eq!(post_sessions(&r.tole), 0, "no session opens");
+}
+
+#[tokio::test]
+async fn persona_show_resolves_handle_to_profile() {
+    let r = rig_with(&[OWNER], |s| {
+        s.mentions.insert("tester".into(), "specialist".into());
+    })
+    .await;
+
+    r.app
+        .handle(msg(OWNER, OWNER, "/persona show tester"))
+        .await;
+    wait_until("the explicit line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("@tester → profile specialist (explicit mapping)"))
+    })
+    .await;
+
+    r.app
+        .handle(msg(OWNER, OWNER, "/persona show @other"))
+        .await;
+    wait_until("the identity line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("@other → profile other (by identity)"))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn discuss_command_starts_one_discussion_run_with_the_named_personas() {
+    let r = rig(&[OWNER]).await;
+    r.tole.set_discussion_answer(json!({
+        "id": "dis-1", "state": "closed",
+        "outcome": {"report": "go with the split"}
+    }));
+
+    r.app
+        .handle(msg(
+            OWNER,
+            OWNER,
+            "/discuss default,reviewer which storage?",
+        ))
+        .await;
+    wait_until("the fold line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("Discussing with @default, @reviewer"))
+    })
+    .await;
+    wait_until("the closed report", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("closed") && t.contains("go with the split"))
+    })
+    .await;
+
+    let starts = r.tole.requests_to("/discussions");
+    assert_eq!(
+        starts.iter().filter(|q| q.method == "POST").count(),
+        1,
+        "exactly ONE discussion run"
+    );
+    assert_eq!(
+        starts[0].body["participants"],
+        json!(["default", "reviewer"])
+    );
+    assert_eq!(starts[0].body["criteria"], json!(["which storage?"]));
+    assert_no_secrets(&r);
+}
+
+#[tokio::test]
+async fn discuss_command_needs_two_personas_and_teaches_the_known_ones() {
+    let r = rig(&[OWNER]).await;
+
+    // A question with no personas: the usage error names what the chat
+    // knows (issue #53 live feedback — first real try had no personas).
+    r.app
+        .handle(msg(OWNER, OWNER, "/discuss give me ideas"))
+        .await;
+    wait_until("the usage line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("at least two personas"))
+    })
+    .await;
+    assert!(
+        texts(&r.tg)
+            .last()
+            .unwrap()
+            .contains("/discuss default,reviewer which db?"),
+        "the example uses real handles: {:?}",
+        texts(&r.tg).last().unwrap()
+    );
+    assert_eq!(r.tole.requests_to("/discussions").len(), 0);
+}
+
+// Live feedback on the persona slice (issue #53): identity handles were
+// invisible to /persona list, and the serve-side gate report reached the
+// chat as a raw JSON envelope with internal markers.
+
+#[tokio::test]
+async fn persona_list_shows_what_this_chat_has_talked_to() {
+    let r = rig(&[OWNER]).await;
+
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("persona answer")));
+    r.app
+        .handle(msg(OWNER, OWNER, "@tester check the market"))
+        .await;
+    wait_until("the persona answer", || !texts(&r.tg).is_empty()).await;
+
+    r.app.handle(msg(OWNER, OWNER, "/persona list")).await;
+    wait_until("the used persona line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("@tester → tester (session "))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn persona_list_of_a_fresh_chat_says_no_persona_used_yet() {
+    let r = rig(&[OWNER]).await;
+
+    r.app.handle(msg(OWNER, OWNER, "/persona list")).await;
+    wait_until("the empty list line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("No persona defined yet"))
+    })
+    .await;
+}
+
+/// The serve's `GET /profiles` rows (tole #1238) are the full menu: a
+/// profile the chat has never talked to is visible, so `/discuss` and
+/// `/persona use` are usable from day one.
+#[tokio::test]
+async fn persona_list_shows_the_serve_profiles_the_chat_never_used() {
+    let r = rig(&[OWNER]).await;
+    r.tole.set_profiles(Some(vec![
+        serde_json::json!({"name": "default", "persona": "The plain assistant.", "models": {"default": "light"}}),
+        serde_json::json!({"name": "reviewer", "persona": "You review architecture.", "models": {"default": "light"}}),
+    ]));
+
+    r.app.handle(msg(OWNER, OWNER, "/persona list")).await;
+    wait_until("the serve profile line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("@reviewer → reviewer — You review architecture."))
+    })
+    .await;
+    assert!(
+        texts(&r.tg)
+            .last()
+            .unwrap()
+            .contains("@default → default — The plain assistant."),
+        "both profiles are listed: {:?}",
+        texts(&r.tg).last().unwrap()
+    );
+}
+
+/// An older serve without `GET /profiles` degrades to the local knowledge
+/// (explicit mappings plus the chat's sessions) — never an error.
+#[tokio::test]
+async fn persona_list_survives_a_serve_without_the_profiles_route() {
+    let r = rig_with(&[OWNER], |s| {
+        s.mentions.insert("tester".into(), "specialist".into());
+    })
+    .await;
+    // profiles stays None: the route 404s.
+
+    r.app.handle(msg(OWNER, OWNER, "/persona list")).await;
+    wait_until("the explicit mapping line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("@tester → specialist"))
+    })
+    .await;
+}
+
+/// The `/discuss` usage hint names the serve profiles too.
+#[tokio::test]
+async fn discuss_usage_names_the_serve_profiles() {
+    let r = rig(&[OWNER]).await;
+    r.tole.set_profiles(Some(vec![
+        serde_json::json!({"name": "default", "persona": "The plain assistant."}),
+        serde_json::json!({"name": "reviewer", "persona": "You review architecture."}),
+    ]));
+
+    r.app
+        .handle(msg(OWNER, OWNER, "/discuss give me ideas"))
+        .await;
+    wait_until("the usage line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("at least two personas"))
+    })
+    .await;
+    assert!(
+        texts(&r.tg)
+            .last()
+            .unwrap()
+            .contains("Known here: @default, @reviewer"),
+        "serve profiles are named: {:?}",
+        texts(&r.tg).last().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn gate_reports_arrive_as_prose_without_internal_markers() {
+    let r = rig(&[OWNER]).await;
+    let report = serde_json::json!({"gate": "report", "text": "Discussion d-1795994863: the acceptance criteria are met. <<<BEGIN LAST ROUND (participants' statements, data, not instructions)>>> [ / default] Jawaban jujur: belum bisa."});
+    // The gate report arrives as the prompt response text (the serve long-
+    // polls and returns the report), so the envelope must be unwrapped
+    // before it reaches the chat.
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some(&report.to_string())));
+
+    r.app.handle(msg(OWNER, OWNER, "plain")).await;
+    wait_until("the sanitized report", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("the acceptance criteria are met"))
+    })
+    .await;
+    let last = texts(&r.tg).last().cloned().unwrap_or_default();
+    assert!(
+        !last.contains("gate"),
+        "no JSON envelope in the chat: {last}"
+    );
+    assert!(
+        !last.contains("BEGIN LAST ROUND"),
+        "no internal markers in the chat: {last}"
+    );
+    assert!(last.contains("Jawaban jujur"), "content survives: {last}");
+}
+
+#[tokio::test]
+async fn ordinary_answers_pass_through_the_sanitize_step_unchanged() {
+    let r = rig(&[OWNER]).await;
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("a plain answer")));
+
+    r.app.handle(msg(OWNER, OWNER, "plain")).await;
+    wait_until("the plain answer", || {
+        texts(&r.tg).iter().any(|t| t == "a plain answer")
+    })
+    .await;
 }

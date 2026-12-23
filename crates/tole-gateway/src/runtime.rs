@@ -20,10 +20,42 @@ use crate::telegram::{TelegramAdapter, TelegramConfig};
 use crate::tole_client::{HttpToleClient, ToleApi, ToleClientConfig};
 
 /// What `--check` found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckReport {
     /// Whether `tole serve` answered `GET /health`.
     pub tole_reachable: bool,
+    /// The profile a chat session opens under, or `None` for tole's default.
+    pub effective_profile: Option<String>,
+    /// The mentionable handles with their resolved profile, sorted by handle
+    /// (issue #41): `(handle, profile)`.
+    pub mentions: Vec<(String, String)>,
+    /// The configured escalation presets, sorted by name (issue #39).
+    pub escalation_presets: Vec<String>,
+}
+
+impl CheckReport {
+    /// The effective default profile as the doctor names it.
+    pub fn effective_profile_name(&self) -> &str {
+        self.effective_profile.as_deref().unwrap_or("tole-default")
+    }
+
+    /// `handle -> profile` lines for the doctor.
+    pub fn mention_lines(&self) -> Vec<String> {
+        self.mentions
+            .iter()
+            .map(|(h, p)| format!("{h} -> {p}"))
+            .collect()
+    }
+}
+
+/// The mentionable handles of the configuration: the `[gateway.mentions]`
+/// entries (sorted by handle) and the profile each resolves to.
+fn mention_list(cfg: &Config) -> Vec<(String, String)> {
+    cfg.gateway
+        .mentions
+        .iter()
+        .map(|(h, p)| (h.clone(), p.clone()))
+        .collect()
 }
 
 /// Load and validate the configuration, resolve every credential, and probe
@@ -77,7 +109,12 @@ pub async fn run_gateway(
                 cfg.discord_token(env).map_err(|e| e.to_string())?;
             }
         }
-        return Ok(CheckReport { tole_reachable });
+        return Ok(CheckReport {
+            tole_reachable,
+            effective_profile: cfg.session_profile().map(str::to_owned),
+            mentions: mention_list(&cfg),
+            escalation_presets: cfg.escalation_presets.keys().cloned().collect(),
+        });
     }
 
     match cfg.channel {
@@ -173,7 +210,11 @@ where
 
     info!(
         "gateway starting (profile: {}, rollover: {} h, allowlisted users: {})",
-        cfg.tole.profile.as_deref().unwrap_or("none"),
+        settings
+            .profile
+            .as_deref()
+            .or(settings.default_profile.as_deref())
+            .unwrap_or("tole-default"),
         cfg.sessions.rollover_hours,
         cfg.auth.allowed_user_ids.len()
     );
@@ -224,7 +265,12 @@ where
     if let Some(t) = receiver_task {
         let _ = t.await;
     }
-    Ok(CheckReport { tole_reachable })
+    Ok(CheckReport {
+        tole_reachable,
+        effective_profile: cfg.session_profile().map(str::to_owned),
+        mentions: mention_list(cfg),
+        escalation_presets: cfg.escalation_presets.keys().cloned().collect(),
+    })
 }
 
 /// Completes on Ctrl-C or, on unix, SIGTERM.
@@ -246,5 +292,30 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_report_names_the_effective_default_profile() {
+        let explicit = CheckReport {
+            tole_reachable: true,
+            effective_profile: Some("someone".into()),
+            mentions: vec![("bob".into(), "robert".into())],
+            escalation_presets: vec!["reviewer".into()],
+        };
+        assert_eq!(explicit.effective_profile_name(), "someone");
+        let own = CheckReport {
+            tole_reachable: false,
+            effective_profile: None,
+            mentions: Vec::new(),
+            escalation_presets: Vec::new(),
+        };
+        assert_eq!(own.effective_profile_name(), "tole-default");
+        assert_eq!(explicit.mention_lines(), vec!["bob -> robert".to_string()]);
+        assert!(own.mention_lines().is_empty());
     }
 }

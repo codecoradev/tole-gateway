@@ -17,6 +17,7 @@
 //! | [`approvals`] | Approval rows to buttons; answers to decisions. |
 //! | [`notify`] | Receiver for tole's signed outbound webhooks (off by default). |
 //! | [`laya`] | Optional Laya prompt pre-classification guard (off by default). |
+//! | [`mentions`] | Leading `@handle` mentions and the profile they route to (#41). |
 //! | [`app`] | The dispatcher that wires everything together. |
 //! | [`runtime`] | Startup: load config, build clients, run the app. |
 
@@ -29,8 +30,11 @@ pub mod channel;
 pub mod config;
 pub mod discord;
 pub mod error;
+pub mod escalation;
 pub mod laya;
+pub mod mentions;
 pub mod notify;
+pub(crate) mod render;
 pub mod runtime;
 pub mod secret;
 pub mod sessions;

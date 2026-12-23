@@ -32,6 +32,9 @@ url = "http://127.0.0.1:7801"
 # basic_password = "..."
 # tole profile every chat session opens under: [a-z0-9_-]{1,64}.
 # profile = "telegram"
+# The fallback profile when `profile` is unset (same rule). Unset: tole's own
+# default profile.
+# default_profile = "telegram"
 # Working directory for new sessions; the serve workspace when unset.
 # cwd = "/home/me/project"
 # Timeout for ordinary requests, in seconds (> 0).
@@ -71,6 +74,15 @@ pairing_ttl_secs = 600
 # Start a new session after this many hours without an owner message (>= 1).
 rollover_hours = 4
 
+# [escalation_presets.<name>]
+# Specialists the default (fallback) session may propose escalating to (HITL:
+# nothing opens until the owner taps Accept). Name: [a-z0-9_-]{1,64}.
+# handles = tole handles of the specialist session (at least one).
+# budget   = estimated budget of the specialist session.
+# [escalation_presets.reviewer]
+# handles = ["@review"]
+# budget = 5000
+
 [notify]
 # Receiver for tole's signed outbound webhooks. OFF by default; see docs/notify.md.
 # It is plain HTTP on loopback: put your own reverse proxy in front of it, or use a
@@ -96,3 +108,18 @@ fallback_poll_secs = 15
 # timeout_ms = 3000                    # TOLE_GATEWAY_LAYA_TIMEOUT_MS
 # inject_flag = 0.7                    # TOLE_GATEWAY_LAYA_INJECT_FLAG (noul >= flag)
 # inject_reject = 0.9                  # TOLE_GATEWAY_LAYA_INJECT_REJECT (noul >= reject)
+
+# Mention routing: `@handle` in chat routes to that persona's own durable
+# session (issue #41). An entry maps the handle to a profile; handles with
+# no entry use the handle itself as the profile name (identity mapping).
+[gateway.mentions]
+# market-research = "market-research"
+# pricing = "pricing-review"
+
+# A message mentioning two or more personas folds into ONE discussion run
+# (serve #1042). These options price the run; both optional, omitted values
+# leave the decision to serve's own defaults.
+[gateway.discussion]
+# budget_tokens = 5000
+# max_rounds = 3
+# criteria = ["a release verdict", "a risk list"]

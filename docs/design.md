@@ -1,9 +1,9 @@
 # tole-gateway design
 
 Status: the Telegram path (G2 and G3) is implemented and tested against fakes;
-not yet run against the real Telegram service. The Discord adapter's text
-flow (issue #32 slice 1) is implemented against fakes; buttons and the
-interaction path are slice 2. This file records decisions and
+not yet run against the real Telegram service. The Discord adapter (issue #32,
+slices 1 and 2: text flow, approval buttons and the interaction path) is
+implemented against fakes. This file records decisions and
 the roadmap; update it in the same PR that changes either.
 
 ## 1. What it is
@@ -45,6 +45,33 @@ logic. Sessions, tools, approvals, budgets and storage stay in tole.
 ### Sessions
 
 - One chat = one tole session, with one profile per chat.
+- Session profile (the fallback chain, #37): a chat binding (none exists yet)
+  → `tole.profile` → `tole.default_profile` → tole's own default profile.
+- Every session open or resume logs one transparency line at INFO:
+  `route: chat=X session=Y state=new|resumed reason=first|idle|rollover|fallback
+  fallback=true|false profile=<name|tole-default>`.
+- Escalation suggestions (tole#977 part 2, #39): the fallback session may end
+  a reply with `escalate: topic=..; handles=..; rationale=..; preset=..;
+  budget=..`. The gateway renders it as Accept / Dismiss buttons — nothing
+  opens and no persona token is spent before Accept (HITL); Accept opens the
+  specialist session under the preset's name (or the first handle), dismissal
+  clears and logs. Anti-nag: one open suggestion per conversation and a
+  dismissed topic is not re-proposed there.
+- Presets are config data (`[escalation_presets.<name>]`: `handles`,
+  `budget`); a suggestion can only name a configured preset. The doctor lists
+  them.
+- Mention routing (tole#969 part 1, #41): a message starting with `@handle`
+  routes to that persona's session. Resolution: explicit `[gateway.mentions]`
+  entry > identity mapping (the handle names the profile) > the fallback
+  profile with a notice in the reply — never a silent generic session.
+- A persona session is one durable session per (chat, handle), exempt from
+  the 4-hour idle rollover; a serve-side rejection of its id opens a fresh
+  one under the same handle. Its approvals surface in the origin chat.
+- A message mentioning two or more personas folds into ONE discussion run
+  (serve #1042, the tole #977 amendment): participants = the resolved
+  profiles in first-mention order, question = the handle-stripped message,
+  priced by `[gateway.discussion]`; one attempt, the outcome delivered in
+  the origin chat; a single mention keeps its persona session (issue #45).
 - A new session starts after **4 hours without a message from the owner**, or
   on `/new`.
   - Only the owner's messages count toward the idle time.
@@ -90,8 +117,10 @@ when the roadmap step that needs them lands:
 | `auth` | Allowlist check and one-time pairing. |
 | `sessions` | Chat-to-session index and the 4-hour rollover rule. |
 | `approvals` | Render approval rows as buttons; map answers to allow or deny; timeouts are denials. |
+| `escalation` | Parse `escalate:` proposals, resolve against config presets with the anti-nag state (one open suggestion per conversation, dismissed topics remembered), render the suggestion and its Accept / Dismiss buttons (#39). |
 | `telegram` | Telegram adapter (long polling, rendering, buttons). |
 | `notify` | Optional webhook receiver (verify, dedupe, hub of announced approvals and turn ends); polling stays as the fallback. |
+| `render` | Message splitter and single-message truncation shared by both adapters, parameterized by the platform limit (Telegram 4096, Discord 2000 UTF-16 units; 20 parts) (#35). |
 
 When the Discord adapter arrives, the common adapter trait is extracted from
 the two concrete adapters and the workspace may split into a library crate plus
@@ -104,7 +133,7 @@ the binary.
 | G1 | Repository bootstrap: workspace skeleton, CI and governance checks, docs. | done |
 | G2 | Telegram adapter: long polling, allowlist and pairing, one chat = one session, `/new`, 4-hour rollover. | implemented, tested against fakes; live Telegram check pending |
 | G3 | Approvals from chat: inline buttons, denial on timeout, polling fallback. | implemented, tested against fakes |
-| G4 | Cron results and notifications through the signed webhook delivery target; second channel (Discord) and the adapter seam extraction. | webhook receiver for approval and `turn_finished` events implemented, tested against fakes and against a real `tole serve` with a `[webhook_out]` destination ([e2e.md](e2e.md)); Discord adapter slice 1 (gateway-ws text flow) implemented against fakes (#32); cron results, approval buttons and the seam extraction planned |
+| G4 | Cron results and notifications through the signed webhook delivery target; second channel (Discord) and the adapter seam extraction. | webhook receiver for approval and `turn_finished` events implemented, tested against fakes and against a real `tole serve` with a `[webhook_out]` destination ([e2e.md](e2e.md)); cron results reach every channel through the generic `ChatPort::send_text` leg (no per-channel code); Discord adapter slices 1 and 2 implemented against fakes (#32): gateway-ws text flow, approval buttons, interactions acknowledged with a type-6 callback, message edits for the outcome; the seam extraction planned |
 | G5 | Web dashboard. | later |
 
 ## Known limitations
