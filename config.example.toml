@@ -122,3 +122,4 @@ fallback_poll_secs = 15
 [gateway.discussion]
 # budget_tokens = 5000
 # max_rounds = 3
+# criteria = ["a release verdict", "a risk list"]

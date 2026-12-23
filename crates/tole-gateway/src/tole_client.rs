@@ -107,6 +107,7 @@ pub trait ToleApi: Send + Sync {
         &self,
         question: &str,
         participants: &[String],
+        criteria: &[String],
         budget_tokens: u64,
         max_rounds: Option<u32>,
     ) -> impl Future<Output = Result<DiscussionOpen, ToleError>> + Send;
@@ -117,6 +118,7 @@ pub trait ToleApi: Send + Sync {
         &self,
         question: &str,
         participants: &[String],
+        criteria: &[String],
         budget_tokens: u64,
         max_rounds: Option<u32>,
     ) -> impl Future<Output = Result<Value, ToleError>> + Send;
@@ -594,6 +596,7 @@ impl ToleApi for HttpToleClient {
         &self,
         question: &str,
         participants: &[String],
+        criteria: &[String],
         budget_tokens: u64,
         max_rounds: Option<u32>,
     ) -> Result<DiscussionOpen, ToleError> {
@@ -604,6 +607,7 @@ impl ToleApi for HttpToleClient {
             Some(Self::discussion_body(
                 question,
                 participants,
+                criteria,
                 budget_tokens,
                 max_rounds,
             )),
@@ -616,6 +620,7 @@ impl ToleApi for HttpToleClient {
         &self,
         question: &str,
         participants: &[String],
+        criteria: &[String],
         budget_tokens: u64,
         max_rounds: Option<u32>,
     ) -> Result<Value, ToleError> {
@@ -626,6 +631,7 @@ impl ToleApi for HttpToleClient {
             Some(Self::discussion_body(
                 question,
                 participants,
+                criteria,
                 budget_tokens,
                 max_rounds,
             )),
@@ -644,15 +650,20 @@ impl ToleApi for HttpToleClient {
 
 impl HttpToleClient {
     /// The request body shared by `POST /discussions` and its estimate.
+    /// The serve requires 1-12 acceptance criteria (the gate checks them);
+    /// a chat-originated discussion sends the question itself as the one
+    /// criterion unless config overrides it.
     fn discussion_body(
         question: &str,
         participants: &[String],
+        criteria: &[String],
         budget_tokens: u64,
         max_rounds: Option<u32>,
     ) -> Value {
         let mut body = json!({
             "question": question,
             "participants": participants,
+            "criteria": criteria,
             "budget_tokens": budget_tokens,
         });
         if let Some(r) = max_rounds {
@@ -697,13 +708,14 @@ mod tests {
     #[test]
     fn discussion_body_carries_only_the_given_fields() {
         let parts = ["reviewer".to_owned(), "security-audit".to_owned()];
+        let crit = ["the question is answered".to_owned()];
         assert_eq!(
-            HttpToleClient::discussion_body("q?", &parts, 5000, None),
+            HttpToleClient::discussion_body("q?", &parts, &crit, 5000, None),
             json!({"question": "q?", "participants": ["reviewer", "security-audit"],
-                   "budget_tokens": 5000})
+                   "criteria": ["the question is answered"], "budget_tokens": 5000})
         );
         assert_eq!(
-            HttpToleClient::discussion_body("q?", &parts, 1, Some(3))["max_rounds"],
+            HttpToleClient::discussion_body("q?", &parts, &crit, 1, Some(3))["max_rounds"],
             json!(3)
         );
     }

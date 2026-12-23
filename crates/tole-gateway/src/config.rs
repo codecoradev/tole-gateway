@@ -196,6 +196,10 @@ pub struct DiscussionSection {
     /// Most rounds the participants may take.
     #[serde(default)]
     pub max_rounds: Option<u32>,
+    /// Acceptance criteria the discussion gate checks (1-12 items). When
+    /// unset, the gateway sends the question itself as the one criterion.
+    #[serde(default)]
+    pub criteria: Option<Vec<String>>,
 }
 
 /// One `[escalation_presets.<name>]` table: a specialist the default
@@ -684,6 +688,14 @@ impl Config {
         if self.gateway.discussion.max_rounds == Some(0) {
             p.push("gateway.discussion.max_rounds must be greater than 0".into());
         }
+        if let Some(c) = &self.gateway.discussion.criteria {
+            if c.is_empty() || c.len() > 12 {
+                p.push(format!(
+                    "gateway.discussion.criteria needs 1 to 12 items, got {}",
+                    c.len()
+                ));
+            }
+        }
         for (name, preset) in &self.escalation_presets {
             if !valid_profile_name(name) {
                 p.push(format!(
@@ -972,7 +984,9 @@ fn is_loopback(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn valid_profile_name(n: &str) -> bool {
+/// The name rule one level up: mentions and profile names share it (issue
+/// #53 uses it for `/persona use` and `/discuss` names).
+pub fn valid_profile_name(n: &str) -> bool {
     (1..=64).contains(&n.len())
         && n.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')

@@ -277,8 +277,9 @@ async fn entries_pages_with_after_and_limit() {
 async fn discussions_start_estimate_and_show() {
     let (fake, client) = fake_with_token().await;
     let parts = ["reviewer".to_owned(), "security-audit".to_owned()];
+    let crit = ["which db? is answered".to_owned()];
     let open = client
-        .start_discussion("which db?", &parts, 5000, Some(3))
+        .start_discussion("which db?", &parts, &crit, 5000, Some(3))
         .await
         .unwrap();
     assert_eq!(open.id, "dis-1");
@@ -288,18 +289,18 @@ async fn discussions_start_estimate_and_show() {
     assert_eq!(
         sent.body,
         json!({"question": "which db?", "participants": ["reviewer", "security-audit"],
-               "budget_tokens": 5000, "max_rounds": 3})
+               "criteria": ["which db? is answered"], "budget_tokens": 5000, "max_rounds": 3})
     );
 
     let estimate = client
-        .estimate_discussion("which db?", &parts, 5000, None)
+        .estimate_discussion("which db?", &parts, &crit, 5000, None)
         .await
         .unwrap();
     assert_eq!(estimate["estimatedTokens"], json!(2000));
     assert_eq!(
         fake.requests_to("/discussions/estimate")[0].body,
         json!({"question": "which db?", "participants": ["reviewer", "security-audit"],
-               "budget_tokens": 5000})
+               "criteria": ["which db? is answered"], "budget_tokens": 5000})
     );
 
     let status = client.discussion("dis-1").await.unwrap();
@@ -319,8 +320,9 @@ async fn discussions_need_auth_and_map_errors() {
     let client =
         HttpToleClient::new(config(&fake.url(), ToleAuth::Bearer(Secret::new("wrong")))).unwrap();
     let parts = ["reviewer".to_owned()];
+    let crit = ["q is answered".to_owned()];
     let e = client
-        .start_discussion("q", &parts, 1, None)
+        .start_discussion("q", &parts, &crit, 1, None)
         .await
         .expect_err("401");
     assert!(matches!(e, ToleError::Unauthorized));
@@ -329,7 +331,7 @@ async fn discussions_need_auth_and_map_errors() {
     assert!(matches!(e, ToleError::NotFound(t) if t == "no such discussion"));
     fake.fail("POST", "/discussions", 409, "id already has a contract");
     let e = client
-        .start_discussion("q", &parts, 1, None)
+        .start_discussion("q", &parts, &crit, 1, None)
         .await
         .expect_err("409");
     assert!(matches!(e, ToleError::Conflict(t) if t == "id already has a contract"));
