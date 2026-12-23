@@ -223,6 +223,14 @@ fn render_outcome(outcome: &Value) -> String {
             if let Some(Value::String(report)) = map.get("report") {
                 return report.clone();
             }
+            // Gate reports carry the prose in `text` (issue #53 live
+            // feedback: `{"gate":"report","text":"..."}` reached the chat
+            // as raw JSON). Same rule as sanitize_gate_report below.
+            if map.get("gate").and_then(Value::as_str) == Some("report") {
+                if let Some(Value::String(text)) = map.get("text") {
+                    return sanitize_gate_report(text);
+                }
+            }
             map.iter()
                 .map(|(k, v)| match v {
                     Value::String(s) => format!("• {k}: {s}"),
@@ -234,6 +242,30 @@ fn render_outcome(outcome: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
+}
+
+/// Serve-side gate reports arrive as a JSON envelope (`{"gate":"report",
+/// "text": ...}`); the chat user sees the text, not the envelope (issue #53
+/// live feedback: the envelope reached the chat as raw JSON). Internal
+/// discussion markers (`<<<BEGIN ... >>>`) stay out of the chat too.
+/// Pure; applied at the one place log text is read.
+fn sanitize_gate_report(text: &str) -> String {
+    let mut out = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(Value::Object(map))
+            if map.get("gate").and_then(Value::as_str) == Some("report")
+                && map.get("text").and_then(Value::as_str).is_some() =>
+        {
+            map["text"].as_str().unwrap_or(text).to_owned()
+        }
+        _ => text.to_owned(),
+    };
+    while let Some(start) = out.find("<<<BEGIN") {
+        match out[start..].find(">>>") {
+            Some(rel) => out.replace_range(start..start + rel + 3, ""),
+            None => break,
+        }
+    }
+    out.trim().to_owned()
 }
 
 /// The transparency line for one session-routing decision. Pure; the app
@@ -850,31 +882,36 @@ where
 
     async fn persona_list(&self, chat: ChatId) {
         let active = self.with(|i| i.active_persona.get(&chat).cloned());
-        let mut lines: Vec<String> = self
-            .settings
-            .mentions
-            .iter()
-            .map(|(h, p)| {
+        let used = self.with(|i| i.index.persona_rows(chat));
+        let mut lines: Vec<String> = Vec::new();
+        let mut listed = std::collections::BTreeSet::new();
+        for (h, p) in &self.settings.mentions {
+            let mark = if active.as_deref() == Some(h.as_str()) {
+                " (active)"
+            } else {
+                ""
+            };
+            lines.push(format!("• @{h} → {p}{mark}"));
+            listed.insert(h.clone());
+        }
+        // What this chat actually talked to (issue #53 live feedback:
+        // identity handles like @default were invisible to the list).
+        for (h, p, sid) in used {
+            if listed.insert(h.clone()) {
                 let mark = if active.as_deref() == Some(h.as_str()) {
                     " (active)"
                 } else {
                     ""
                 };
-                format!("• @{h} → {p}{mark}")
-            })
-            .collect();
+                lines.push(format!("• @{h} → {p} (session {sid}){mark}"));
+            }
+        }
         if lines.is_empty() {
             lines.push(
-                "No explicit persona mapping. A handle that names a profile \
-                 still works as a mention or with /persona use."
+                "No persona used yet. A handle that names a profile still works as a mention \
+                 or with /persona use."
                     .to_owned(),
             );
-        }
-        if let Some(a) = &active {
-            let mapped = self.settings.mentions.iter().any(|(h, _)| h == a);
-            if !mapped {
-                lines.push(format!("• @{a} (active, by identity)"));
-            }
         }
         lines.push(
             "/persona use <name> selects; /persona reset returns to the default routing.".into(),
@@ -1032,6 +1069,9 @@ where
             Err(f) => self.report(chat, &f).await,
             Ok((sid, PromptOutcome::Reply { stop_reason, text })) => {
                 debug!("turn on {sid} ended: {stop_reason}");
+                // Gate reports and other envelopes are unwrapped here; the
+                // chat user sees the prose (issue #53 live feedback).
+                let text = text.as_deref().map(sanitize_gate_report);
                 let (shown, proposal) = split_reply(text.as_deref().unwrap_or(""));
                 // A handle that fell back says so above the answer (#41).
                 let notice = self.with(|i| {
@@ -2113,7 +2153,7 @@ where
             let page = self.tole.entries(sid, at, 100).await?;
             for e in &page.entries {
                 if let Some(("assistant", t)) = e.message() {
-                    text = Some(t.to_owned());
+                    text = Some(sanitize_gate_report(t));
                 }
             }
             let next = page.next_after.max(at);

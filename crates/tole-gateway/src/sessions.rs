@@ -327,6 +327,27 @@ impl SessionIndex {
     /// Record the session of `(chat, handle)`, replacing the old one. The chat
     /// itself gets an index entry when it had none, so the map persists even
     /// for a chat whose first message is a mention.
+    /// The persona sessions of this chat (issue #41), as (handle, profile,
+    /// session id) — used by `/persona list` to show what this chat has
+    /// actually talked to (issue #53 live feedback).
+    pub fn persona_rows(&self, chat: ChatId) -> Vec<(String, String, String)> {
+        self.chats
+            .get(&chat.0)
+            .map(|c| {
+                c.personas
+                    .iter()
+                    .map(|(h, p)| {
+                        (
+                            h.clone(),
+                            p.profile.clone().unwrap_or_else(|| h.clone()),
+                            p.session_id.clone(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn record_persona(
         &mut self,
         chat: ChatId,

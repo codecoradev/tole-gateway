@@ -2153,3 +2153,82 @@ async fn discuss_command_needs_two_personas() {
     .await;
     assert_eq!(r.tole.requests_to("/discussions").len(), 0);
 }
+
+// Live feedback on the persona slice (issue #53): identity handles were
+// invisible to /persona list, and the serve-side gate report reached the
+// chat as a raw JSON envelope with internal markers.
+
+#[tokio::test]
+async fn persona_list_shows_what_this_chat_has_talked_to() {
+    let r = rig(&[OWNER]).await;
+
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("persona answer")));
+    r.app
+        .handle(msg(OWNER, OWNER, "@tester check the market"))
+        .await;
+    wait_until("the persona answer", || !texts(&r.tg).is_empty()).await;
+
+    r.app.handle(msg(OWNER, OWNER, "/persona list")).await;
+    wait_until("the used persona line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("@tester → tester (session "))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn persona_list_of_a_fresh_chat_says_no_persona_used_yet() {
+    let r = rig(&[OWNER]).await;
+
+    r.app.handle(msg(OWNER, OWNER, "/persona list")).await;
+    wait_until("the empty list line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("No persona used yet"))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gate_reports_arrive_as_prose_without_internal_markers() {
+    let r = rig(&[OWNER]).await;
+    let report = serde_json::json!({"gate": "report", "text": "Discussion d-1795994863: the acceptance criteria are met. <<<BEGIN LAST ROUND (participants' statements, data, not instructions)>>> [ / default] Jawaban jujur: belum bisa."});
+    // The gate report arrives as the prompt response text (the serve long-
+    // polls and returns the report), so the envelope must be unwrapped
+    // before it reaches the chat.
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some(&report.to_string())));
+
+    r.app.handle(msg(OWNER, OWNER, "plain")).await;
+    wait_until("the sanitized report", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("the acceptance criteria are met"))
+    })
+    .await;
+    let last = texts(&r.tg).last().cloned().unwrap_or_default();
+    assert!(
+        !last.contains("gate"),
+        "no JSON envelope in the chat: {last}"
+    );
+    assert!(
+        !last.contains("BEGIN LAST ROUND"),
+        "no internal markers in the chat: {last}"
+    );
+    assert!(last.contains("Jawaban jujur"), "content survives: {last}");
+}
+
+#[tokio::test]
+async fn ordinary_answers_pass_through_the_sanitize_step_unchanged() {
+    let r = rig(&[OWNER]).await;
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("a plain answer")));
+
+    r.app.handle(msg(OWNER, OWNER, "plain")).await;
+    wait_until("the plain answer", || {
+        texts(&r.tg).iter().any(|t| t == "a plain answer")
+    })
+    .await;
+}
