@@ -2139,11 +2139,13 @@ async fn discuss_command_starts_one_discussion_run_with_the_named_personas() {
 }
 
 #[tokio::test]
-async fn discuss_command_needs_two_personas() {
+async fn discuss_command_needs_two_personas_and_teaches_the_known_ones() {
     let r = rig(&[OWNER]).await;
 
+    // A question with no personas: the usage error names what the chat
+    // knows (issue #53 live feedback — first real try had no personas).
     r.app
-        .handle(msg(OWNER, OWNER, "/discuss only-one nope"))
+        .handle(msg(OWNER, OWNER, "/discuss give me ideas"))
         .await;
     wait_until("the usage line", || {
         texts(&r.tg)
@@ -2151,6 +2153,14 @@ async fn discuss_command_needs_two_personas() {
             .any(|t| t.contains("at least two personas"))
     })
     .await;
+    assert!(
+        texts(&r.tg)
+            .last()
+            .unwrap()
+            .contains("/discuss default,reviewer which db?"),
+        "the example uses real handles: {:?}",
+        texts(&r.tg).last().unwrap()
+    );
     assert_eq!(r.tole.requests_to("/discussions").len(), 0);
 }
 

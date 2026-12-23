@@ -1006,9 +1006,32 @@ where
             })
             .collect();
         if handles.len() < 2 {
+            // Make the error teach the command: name the handles this chat
+            // knows (issue #53 live feedback — the owner's first try sent a
+            // question with no personas at all).
+            let mut known: Vec<String> = self.settings.mentions.keys().cloned().collect();
+            for (h, _, _) in self.with(|i| i.index.persona_rows(chat)) {
+                if !known.contains(&h) {
+                    known.push(h);
+                }
+            }
+            known.sort();
+            let known_line = if known.is_empty() {
+                String::new()
+            } else {
+                let names = known
+                    .iter()
+                    .map(|h| format!("@{h}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(" Known here: {names}.")
+            };
             self.say(
                 chat,
-                "Usage: /discuss <persona1>,<persona2>[,...] <question> — at least two personas.",
+                &format!(
+                    "Usage: /discuss <persona1>,<persona2>[,...] <question> — at least two \
+                     personas, e.g. /discuss default,reviewer which db?{known_line}"
+                ),
             )
             .await;
             return;
