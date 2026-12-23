@@ -37,7 +37,8 @@ use serde_json::{json, Value};
 use crate::config::ToleAuth;
 use crate::error::ToleError;
 use crate::types::{
-    ApprovalRow, Decision, DecisionAck, EntriesPage, PromptOutcome, SessionOpen, SessionStatus,
+    ApprovalRow, Decision, DecisionAck, DiscussionOpen, DiscussionStatus, EntriesPage,
+    PromptOutcome, SessionOpen, SessionStatus,
 };
 
 /// The operations the gateway needs from `tole serve`. The app is generic over
@@ -98,6 +99,33 @@ pub trait ToleApi: Send + Sync {
         after: u64,
         limit: u32,
     ) -> impl Future<Output = Result<EntriesPage, ToleError>> + Send;
+
+    /// `POST /discussions`: start one discussion run. The server answers
+    /// `202` with its id at once; the run itself is read with
+    /// [`ToleApi::discussion`].
+    fn start_discussion(
+        &self,
+        question: &str,
+        participants: &[String],
+        budget_tokens: u64,
+        max_rounds: Option<u32>,
+    ) -> impl Future<Output = Result<DiscussionOpen, ToleError>> + Send;
+
+    /// `POST /discussions/estimate` (`--dry-run`): validates and prices a
+    /// discussion; writes nothing, calls no model.
+    fn estimate_discussion(
+        &self,
+        question: &str,
+        participants: &[String],
+        budget_tokens: u64,
+        max_rounds: Option<u32>,
+    ) -> impl Future<Output = Result<Value, ToleError>> + Send;
+
+    /// `GET /discussions/{id}`.
+    fn discussion(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<DiscussionStatus, ToleError>> + Send;
 }
 
 /// Everything [`HttpToleClient`] needs.
@@ -561,6 +589,77 @@ impl ToleApi for HttpToleClient {
         self.json(Method::GET, url, None, self.request_timeout)
             .await
     }
+
+    async fn start_discussion(
+        &self,
+        question: &str,
+        participants: &[String],
+        budget_tokens: u64,
+        max_rounds: Option<u32>,
+    ) -> Result<DiscussionOpen, ToleError> {
+        let url = self.url(&["discussions"], &[]);
+        self.json(
+            Method::POST,
+            url,
+            Some(Self::discussion_body(
+                question,
+                participants,
+                budget_tokens,
+                max_rounds,
+            )),
+            self.request_timeout,
+        )
+        .await
+    }
+
+    async fn estimate_discussion(
+        &self,
+        question: &str,
+        participants: &[String],
+        budget_tokens: u64,
+        max_rounds: Option<u32>,
+    ) -> Result<Value, ToleError> {
+        let url = self.url(&["discussions", "estimate"], &[]);
+        self.json(
+            Method::POST,
+            url,
+            Some(Self::discussion_body(
+                question,
+                participants,
+                budget_tokens,
+                max_rounds,
+            )),
+            self.request_timeout,
+        )
+        .await
+    }
+
+    async fn discussion(&self, id: &str) -> Result<DiscussionStatus, ToleError> {
+        check_id(id)?;
+        let url = self.url(&["discussions", id], &[]);
+        self.json(Method::GET, url, None, self.request_timeout)
+            .await
+    }
+}
+
+impl HttpToleClient {
+    /// The request body shared by `POST /discussions` and its estimate.
+    fn discussion_body(
+        question: &str,
+        participants: &[String],
+        budget_tokens: u64,
+        max_rounds: Option<u32>,
+    ) -> Value {
+        let mut body = json!({
+            "question": question,
+            "participants": participants,
+            "budget_tokens": budget_tokens,
+        });
+        if let Some(r) = max_rounds {
+            body["max_rounds"] = json!(r);
+        }
+        body
+    }
 }
 
 #[cfg(test)]
@@ -593,6 +692,20 @@ mod tests {
         let text = format!("{cfg:?}");
         assert!(!text.contains("hunter2") && !text.contains("bob"), "{text}");
         assert!(text.contains("***@127.0.0.1"), "{text}");
+    }
+
+    #[test]
+    fn discussion_body_carries_only_the_given_fields() {
+        let parts = ["reviewer".to_owned(), "security-audit".to_owned()];
+        assert_eq!(
+            HttpToleClient::discussion_body("q?", &parts, 5000, None),
+            json!({"question": "q?", "participants": ["reviewer", "security-audit"],
+                   "budget_tokens": 5000})
+        );
+        assert_eq!(
+            HttpToleClient::discussion_body("q?", &parts, 1, Some(3))["max_rounds"],
+            json!(3)
+        );
     }
 
     #[test]

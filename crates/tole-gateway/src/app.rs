@@ -34,7 +34,7 @@ use crate::config::{Config, EscalationPreset};
 use crate::error::{ChatError, ToleError};
 use crate::escalation::{split_reply, Suggestion, SuggestionButtons, SuggestionPress};
 use crate::laya::{prompt_prefix_sha256, GuardVerdict, LayaGuard};
-use crate::mentions::{self, Resolved};
+use crate::mentions::{self, Mention, Resolved};
 use crate::notify::{NotifyHub, TurnCode, TurnFinished, TurnStatus};
 use crate::sessions::{can_force_new, plan, plan_persona, Clock, NewReason, Plan, SessionIndex};
 use crate::tole_client::ToleApi;
@@ -82,6 +82,11 @@ pub struct AppSettings {
     /// (`[gateway.mentions]`, issue #41). Empty: every `@handle` resolves by
     /// identity.
     pub mentions: BTreeMap<String, String>,
+    /// Options of a multi-mention discussion run (issue #45). `None`: tole's
+    /// own default (the gateway sends nothing).
+    pub discussion_budget_tokens: Option<u64>,
+    /// See [`AppSettings::discussion_budget_tokens`].
+    pub discussion_max_rounds: Option<u32>,
 }
 
 impl Default for AppSettings {
@@ -99,6 +104,8 @@ impl Default for AppSettings {
             pairing_ttl: Duration::from_secs(600),
             escalation_presets: BTreeMap::new(),
             mentions: BTreeMap::new(),
+            discussion_budget_tokens: None,
+            discussion_max_rounds: None,
         }
     }
 }
@@ -114,6 +121,8 @@ impl AppSettings {
             pairing_ttl: Duration::from_secs(cfg.auth.pairing_ttl_secs),
             escalation_presets: cfg.escalation_presets.clone(),
             mentions: cfg.gateway.mentions.clone(),
+            discussion_budget_tokens: cfg.gateway.discussion.budget_tokens,
+            discussion_max_rounds: cfg.gateway.discussion.max_rounds,
             ..Self::default()
         }
     }
@@ -767,6 +776,12 @@ where
     }
 
     async fn run_message(&self, chat: ChatId, text: &str) {
+        let handles = mentions::parse_all(text);
+        // Two or more personas fold into ONE discussion run (issue #45, the
+        // tole #977 amendment); a single mention keeps its persona session.
+        if handles.len() > 1 {
+            return self.run_discussion(chat, text, &handles).await;
+        }
         let mention = mentions::parse(text);
         let (session_id, profile, persona) = match &mention {
             Some(m) => match self.ensure_persona(chat, &m.handle).await {
@@ -873,6 +888,110 @@ where
                 Some(handle)
             )
         );
+    }
+
+    /// Fold a multi-mention message into ONE discussion run (issue #45, the
+    /// tole #977 amendment): the resolved profiles of every mentioned handle
+    /// form the participant set, the message without its handle tokens is
+    /// the question. One attempt — a start failure is reported to the chat,
+    /// never retried. The run is polled until it closes; the outcome is
+    /// delivered in the chat it started from.
+    async fn run_discussion(&self, chat: ChatId, text: &str, handles: &[Mention]) {
+        let participants: Vec<String> = handles
+            .iter()
+            .map(|h| {
+                mentions::resolve(
+                    &h.handle,
+                    &self.settings.mentions,
+                    self.settings.resolve_profile(),
+                )
+                .profile()
+                .unwrap_or("?")
+                .to_owned()
+            })
+            .collect();
+        let question = mentions::strip_handles(text);
+        let handles_line = handles
+            .iter()
+            .map(|h| h.handle.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let opened = self
+            .tole
+            .start_discussion(
+                &question,
+                &participants,
+                self.settings.discussion_budget_tokens.unwrap_or(0),
+                self.settings.discussion_max_rounds,
+            )
+            .await;
+        let open = match opened {
+            Ok(o) => o,
+            Err(e) => {
+                warn!("discussion fold failed for @{handles_line}: {e}");
+                self.say(
+                    chat,
+                    &format!(
+                        "The discussion with {handles_line} could not start ({e}); nothing was retried."
+                    ),
+                )
+                .await;
+                return;
+            }
+        };
+        info!(
+            "{}",
+            route_line(
+                chat,
+                &open.id,
+                RouteState::New,
+                RouteReason::Mention,
+                false,
+                participants.first().map(String::as_str),
+                Some(&handles_line),
+            )
+        );
+        let named = handles
+            .iter()
+            .map(|h| format!("@{}", h.handle))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.say(
+            chat,
+            &format!("Discussing with {named} — I will report when it closes."),
+        )
+        .await;
+        // Poll until the run closes; a typing tick keeps the chat alive.
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            match self.tole.discussion(&open.id).await {
+                Ok(status) => {
+                    if status.is_closed() {
+                        let outcome = status
+                            .outcome
+                            .map(|o| o.to_string())
+                            .unwrap_or_else(|| "{}".to_owned());
+                        self.say(
+                            chat,
+                            &format!("The discussion with {named} closed: {outcome}"),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+                Err(e) => {
+                    self.say(
+                        chat,
+                        &format!("I could not read the discussion state ({e}); use /status."),
+                    )
+                    .await;
+                    return;
+                }
+            }
+            if let Err(e) = self.chat.typing(chat).await {
+                debug!("typing indicator failed: {e}");
+            }
+        }
     }
 
     /// The durable persona session for `(chat, handle)` (issue #41): the one

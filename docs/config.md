@@ -108,3 +108,10 @@ that profile. Handles with no entry use the handle itself as the profile
 name; when serve refuses it, the gateway falls back to the configured
 fallback profile and says so in the reply. Names follow the profile name
 rule.
+
+### `gateway.discussion`
+
+Options of a multi-mention discussion run (issue #45): `budget_tokens` and
+`max_rounds`, both optional positive integers. When a message mentions two
+or more personas, the gateway starts ONE discussion with those participants
+and these limits; values left unset are decided by serve.

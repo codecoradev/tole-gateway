@@ -115,3 +115,10 @@ fallback_poll_secs = 15
 [gateway.mentions]
 # market-research = "market-research"
 # pricing = "pricing-review"
+
+# A message mentioning two or more personas folds into ONE discussion run
+# (serve #1042). These options price the run; both optional, omitted values
+# leave the decision to serve's own defaults.
+[gateway.discussion]
+# budget_tokens = 5000
+# max_rounds = 3

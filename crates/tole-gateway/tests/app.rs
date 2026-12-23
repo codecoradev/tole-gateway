@@ -327,7 +327,7 @@ async fn every_routing_decision_logs_one_route_line() {
     // briefly instead of asserting on one snapshot (the CI runner once read
     // zero lines).
     let mut routes: Vec<String> = Vec::new();
-    for _ in 0..200 {
+    for _ in 0..600 {
         let got = lines.lock().unwrap().clone();
         routes = got
             .iter()
@@ -337,7 +337,7 @@ async fn every_routing_decision_logs_one_route_line() {
         if routes.len() >= 2 {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     assert_eq!(routes.len(), 2, "{routes:?}");
     assert!(routes[0].contains("state=new reason=first"), "{routes:?}");
@@ -1851,5 +1851,96 @@ async fn a_persona_approval_surfaces_in_the_origin_chat() {
         vec![("apr-1".to_owned(), "allow".to_owned())]
     );
     assert_eq!(texts(&r.tg).last().unwrap(), "done after approval");
+    assert_no_secrets(&r);
+}
+
+// === Multi-mention fold into ONE discussion run (issue #45) ===
+
+#[tokio::test]
+async fn two_mentions_fold_into_one_discussion_run() {
+    let r = rig_with(&[OWNER], |s| {
+        s.discussion_budget_tokens = Some(5000);
+        s.discussion_max_rounds = Some(2);
+    })
+    .await;
+    // The discussion closes before the first status poll.
+    r.tole.set_discussion_answer(json!({
+        "id": "dis-1", "state": "closed",
+        "outcome": {"report": "use postgres"}
+    }));
+
+    r.app
+        .handle(msg(OWNER, OWNER, "@tester ask @reviewer which db"))
+        .await;
+    wait_until("the fold line", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("Discussing with @tester, @reviewer"))
+    })
+    .await;
+    wait_until("the closed report", || {
+        texts(&r.tg)
+            .iter()
+            .any(|t| t.contains("closed") && t.contains("use postgres"))
+    })
+    .await;
+
+    let starts = r.tole.requests_to("/discussions");
+    assert_eq!(
+        starts.iter().filter(|q| q.method == "POST").count(),
+        1,
+        "exactly ONE discussion run"
+    );
+    assert_eq!(
+        starts[0].body,
+        json!({"question": "ask which db",
+               "participants": ["tester", "reviewer"],
+               "budget_tokens": 5000, "max_rounds": 2})
+    );
+    assert_no_secrets(&r);
+}
+
+#[tokio::test]
+async fn a_single_mention_starts_no_discussion() {
+    let r = rig(&[OWNER]).await;
+
+    r.tole
+        .script_prompt(PromptStep::reply("end_turn", Some("persona answer")));
+    r.app.handle(msg(OWNER, OWNER, "@tester hello")).await;
+    wait_until("the persona answer", || {
+        texts(&r.tg)
+            .last()
+            .is_some_and(|t| t.contains("persona answer"))
+    })
+    .await;
+
+    assert!(
+        r.tole.requests_to("/discussions").is_empty(),
+        "one handle keeps the persona-session path"
+    );
+    assert_no_secrets(&r);
+}
+
+#[tokio::test]
+async fn a_failed_discussion_start_is_reported_and_never_retried() {
+    let r = rig(&[OWNER]).await;
+    r.tole.fail("POST", "/discussions", 400, "bad budget");
+
+    r.app
+        .handle(msg(OWNER, OWNER, "@tester ask @reviewer which db"))
+        .await;
+    wait_until("the failure line", || {
+        texts(&r.tg).iter().any(|t| t.contains("could not start"))
+    })
+    .await;
+
+    let starts = r.tole.requests_to("/discussions");
+    assert_eq!(
+        starts.iter().filter(|q| q.method == "POST").count(),
+        1,
+        "one attempt, no retry storm"
+    );
+    let said = texts(&r.tg).join("\n");
+    assert!(said.contains("tester,reviewer"), "{said:?}");
     assert_no_secrets(&r);
 }

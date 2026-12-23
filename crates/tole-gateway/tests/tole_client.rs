@@ -273,6 +273,69 @@ async fn entries_pages_with_after_and_limit() {
     assert!(!rest.has_more);
 }
 
+#[tokio::test]
+async fn discussions_start_estimate_and_show() {
+    let (fake, client) = fake_with_token().await;
+    let parts = ["reviewer".to_owned(), "security-audit".to_owned()];
+    let open = client
+        .start_discussion("which db?", &parts, 5000, Some(3))
+        .await
+        .unwrap();
+    assert_eq!(open.id, "dis-1");
+    let sent = fake.requests_to("/discussions")[0].clone();
+    assert_eq!(sent.method, "POST");
+    assert_eq!(sent.auth_scheme, "bearer");
+    assert_eq!(
+        sent.body,
+        json!({"question": "which db?", "participants": ["reviewer", "security-audit"],
+               "budget_tokens": 5000, "max_rounds": 3})
+    );
+
+    let estimate = client
+        .estimate_discussion("which db?", &parts, 5000, None)
+        .await
+        .unwrap();
+    assert_eq!(estimate["estimatedTokens"], json!(2000));
+    assert_eq!(
+        fake.requests_to("/discussions/estimate")[0].body,
+        json!({"question": "which db?", "participants": ["reviewer", "security-audit"],
+               "budget_tokens": 5000})
+    );
+
+    let status = client.discussion("dis-1").await.unwrap();
+    assert_eq!(status.state, "running");
+    assert!(!status.is_closed());
+    fake.set_discussion_answer(json!({"id": "dis-1", "state": "closed",
+        "outcome": {"report": "use postgres"}}));
+    let status = client.discussion("dis-1").await.unwrap();
+    assert!(status.is_closed());
+    assert_eq!(status.outcome.unwrap()["report"], "use postgres");
+}
+
+#[tokio::test]
+async fn discussions_need_auth_and_map_errors() {
+    let fake = FakeTole::start().await;
+    fake.require_bearer(TOKEN);
+    let client =
+        HttpToleClient::new(config(&fake.url(), ToleAuth::Bearer(Secret::new("wrong")))).unwrap();
+    let parts = ["reviewer".to_owned()];
+    let e = client
+        .start_discussion("q", &parts, 1, None)
+        .await
+        .expect_err("401");
+    assert!(matches!(e, ToleError::Unauthorized));
+    let client = client_for(&fake);
+    let e = client.discussion("nope").await.expect_err("404");
+    assert!(matches!(e, ToleError::NotFound(t) if t == "no such discussion"));
+    fake.fail("POST", "/discussions", 409, "id already has a contract");
+    let e = client
+        .start_discussion("q", &parts, 1, None)
+        .await
+        .expect_err("409");
+    assert!(matches!(e, ToleError::Conflict(t) if t == "id already has a contract"));
+    assert_eq!(fake.requests_to("/discussions").len(), 2);
+}
+
 async fn expect_err<T: std::fmt::Debug>(
     fake: &FakeTole,
     status: u16,

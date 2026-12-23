@@ -47,6 +47,35 @@ fn valid_handle(h: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Every `@handle` token of `text` in order of appearance (issue #45). A
+/// token counts only when it would count as a leading mention: it starts with
+/// `@`, is name-rule-valid and at most 64 bytes; anything else (a mid-word
+/// `a@b.com`, a lone `@`) is skipped. Repeated handles are kept once, at
+/// their first position. Empty when the message mentions nobody.
+pub fn parse_all(text: &str) -> Vec<Mention> {
+    let mut out: Vec<Mention> = Vec::new();
+    for word in text.split_whitespace() {
+        let Some(m) = parse(word) else {
+            continue;
+        };
+        if !out.iter().any(|s: &Mention| s.handle == m.handle) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// The message with every mention-looking token removed, whitespace
+/// collapsed. A token is mention-looking when it starts with `@` and names
+/// something after it — valid or not, garbage handles do not reach the
+/// question either.
+pub fn strip_handles(text: &str) -> String {
+    text.split_whitespace()
+        .filter(|w| !(w.starts_with('@') && w.len() > 1))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// How a mention was resolved. Pure data: the app logs and speaks it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolved {
@@ -141,6 +170,32 @@ mod tests {
         assert_eq!(m.handle, "review_2");
         assert_eq!(m.rest, "do it\nnow");
         assert_eq!(parse("@solo").map(|m| m.rest), Some(String::new()));
+    }
+
+    #[test]
+    fn parse_all_keeps_every_valid_handle_once_in_order() {
+        assert!(parse_all("hello there a@b.com @").is_empty());
+        assert_eq!(
+            parse_all("@solo that is all"),
+            vec![Mention {
+                handle: "solo".into(),
+                rest: String::new()
+            }]
+        );
+        let two = parse_all("@alpha ask @Beta-2 why");
+        assert_eq!(
+            two.iter().map(|m| m.handle.as_str()).collect::<Vec<_>>(),
+            ["alpha", "beta-2"]
+        );
+        let three = parse_all("@a x @b y @c");
+        assert_eq!(three.len(), 3);
+        // Invalid tokens are skipped, repeats keep their first position.
+        let mixed = parse_all("@Bad! @ok mail me@x.com @ok @Ünïcode @second");
+        assert_eq!(
+            mixed.iter().map(|m| m.handle.as_str()).collect::<Vec<_>>(),
+            ["ok", "second"]
+        );
+        assert_eq!(strip_handles("@a x @Bad! @b y"), "x y");
     }
 
     #[test]
