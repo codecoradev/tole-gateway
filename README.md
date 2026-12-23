@@ -85,6 +85,84 @@ Telegram  <--long polling-->  tole-gateway  <--HTTP, loopback-->  tole serve
 | `/status` | Show whether the session is working or idle. |
 | `/help` | List the commands. |
 
+## Fallback + transparency
+
+A message that names no one reaches the default (fallback) session, its reply
+lands in the chat it came from, and the gateway's log names the profile the
+message was routed to.
+
+- The session profile resolves in this order: `tole.profile`, then
+  `tole.default_profile`, then tole's own default profile.
+- Every session open or resume writes exactly one INFO log line:
+  `route: chat=<id> session=<id> state=new|resumed reason=first|idle|rollover|fallback fallback=<true|false> profile=<name|tole-default>`
+  (`fallback` is true when `tole.profile` is unset).
+- `tole-gateway --check` prints the effective default profile.
+
+## Escalation suggestions (HITL)
+
+The fallback session may propose a specialist, but nothing opens until you tap
+Accept — no persona session, no persona tokens, no tool grants happen before
+that tap, and dismissing is free.
+
+- A proposal is the last line of a reply in the form
+  `escalate: topic=<slug>; handles=<a,b>; rationale=<text>; preset=<name>; budget=<n>`
+  (`topic` and at least one of `handles` / `preset` are required). The gateway
+  renders it as one message with Accept / Dismiss buttons, showing the handles,
+  the rationale, the preset and the budget estimate.
+- Accept opens the specialist session under the preset's name (or the first
+  handle when no preset applies) and the chat is told the session is open.
+- Anti-nag: at most one open suggestion per conversation, and a dismissed topic
+  is not proposed again in the same conversation.
+- Presets are config data under `[escalation_presets.<name>]`
+  (`handles`, `budget`): a suggestion can only name a configured preset, never
+  one the model invents. `tole-gateway --check` lists them.
+
+## Persona commands
+
+Personas come from config files (tole user-config profiles plus the
+gateway's `[gateway.mentions]` mapping); the chat commands only read and
+select (issue #53, the owner's Telegram decision):
+
+- `/persona list` — known mappings, with the chat's active persona marked
+- `/persona use <name>` — the chat's plain messages route to that persona's
+  durable session, no `@` needed; an unknown name gets the refusal notice
+- `/persona reset` — back to the default routing
+- `/persona show <name>` — which profile a handle resolves to
+- `/discuss a,b question` — ONE discussion run with those personas; the
+  Telegram-safe way to fold, where an `@` token can link a real username
+
+The active persona is per chat and in-memory: a gateway restart returns
+to the default routing. On Telegram the commands are registered with
+`setMyCommands` at startup so they appear in the menu.
+
+## Mention routing
+
+A message that starts with `@handle` routes to that persona's own session
+instead of the chat's fallback session (issue #41, tole#969 part 1):
+
+- Resolution order: an explicit `[gateway.mentions]` entry
+  (`handle = "profile-name"`) wins; otherwise the handle itself is the
+  profile name (identity mapping — adding a profile to tole's config makes
+  `@thatname` routable with no gateway change); when serve refuses the
+  profile, the gateway falls back to the configured fallback profile and
+  says so in the reply — an unknown handle never silently becomes a generic
+  session.
+- The persona session is durable: one session per (chat, handle), not
+  subject to the 4-hour idle rollover, so the persona accumulates memory
+  across mentions. If serve no longer knows the stored session, a fresh one
+  is opened under the same handle.
+- Approvals from a persona session surface in the same chat, through the
+  existing approval flow.
+- The route line carries `mention=<handle>` and `reason=mention` whenever a
+  message routes by mention. `tole-gateway --check` lists the mentionable
+  handles and the profiles they resolve to.
+- A message mentioning several personas folds into ONE discussion run
+  (`POST /discussions`, serve #1042): the resolved profiles form the
+  participant set, the message without its handle tokens is the question,
+  and `[gateway.discussion]` (`budget_tokens`, `max_rounds`) prices it. The
+  run is polled and its outcome delivered in the same chat; a start failure
+  is reported and never retried.
+
 ## Security model
 
 - Allowlist or pairing only; messages from anyone else are dropped silently.

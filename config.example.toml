@@ -5,10 +5,14 @@
 # does hold a secret it must be chmod 600 too, or the gateway refuses to start.
 # Environment variables win over files, and files win over inline values:
 #   TOLE_SERVE_TOKEN, TOLE_SERVE_BASIC_USER, TOLE_SERVE_BASIC_PASSWORD,
-#   TOLE_GATEWAY_BOT_TOKEN, TOLE_GATEWAY_WEBHOOK_KEY,
+#   TOLE_GATEWAY_BOT_TOKEN, TOLE_GATEWAY_DISCORD_TOKEN, TOLE_GATEWAY_WEBHOOK_KEY,
 #   TOLE_GATEWAY_LAYA_URL, TOLE_GATEWAY_LAYA_TOKEN,
 #   TOLE_GATEWAY_LAYA_TIMEOUT_MS, TOLE_GATEWAY_LAYA_INJECT_FLAG,
 #   TOLE_GATEWAY_LAYA_INJECT_REJECT
+
+# Which chat platform to serve: "telegram" (the default) or "discord".
+# One channel runs at a time.
+# channel = "telegram"
 
 # Where the gateway keeps its own state (the chat-to-session index).
 # Default: $XDG_STATE_HOME/tole-gateway, else ~/.local/state/tole-gateway.
@@ -28,6 +32,9 @@ url = "http://127.0.0.1:7801"
 # basic_password = "..."
 # tole profile every chat session opens under: [a-z0-9_-]{1,64}.
 # profile = "telegram"
+# The fallback profile when `profile` is unset (same rule). Unset: tole's own
+# default profile.
+# default_profile = "telegram"
 # Working directory for new sessions; the serve workspace when unset.
 # cwd = "/home/me/project"
 # Timeout for ordinary requests, in seconds (> 0).
@@ -45,8 +52,19 @@ api_base = "https://api.telegram.org"
 # Long-poll timeout in seconds (1 to 50).
 poll_timeout_secs = 30
 
+[discord]
+# Used when channel = "discord" (issue #32, slice 1: the text flow — DM
+# messages, replies, typing; approvals arrive with slice 2).
+# Bot token (prefer TOLE_GATEWAY_DISCORD_TOKEN or bot_token_file).
+# bot_token = "MTIz..."
+# File holding the bot token; must be chmod 600.
+# bot_token_file = "/etc/tole-gateway/discord.token"
+# REST API base URL; change only for tests (http:// only on loopback).
+api_base = "https://discord.com/api/v10"
+
 [auth]
-# Telegram user ids allowed to use the bot (positive integers).
+# Chat user ids allowed to use the bot (positive integers: Telegram user ids
+# on the Telegram channel, Discord user ids on the Discord channel).
 # An empty list is valid: the bot starts in pairing mode.
 allowed_user_ids = []
 # How long a pairing code stays valid, in seconds (at least 30).
@@ -55,6 +73,15 @@ pairing_ttl_secs = 600
 [sessions]
 # Start a new session after this many hours without an owner message (>= 1).
 rollover_hours = 4
+
+# [escalation_presets.<name>]
+# Specialists the default (fallback) session may propose escalating to (HITL:
+# nothing opens until the owner taps Accept). Name: [a-z0-9_-]{1,64}.
+# handles = tole handles of the specialist session (at least one).
+# budget   = estimated budget of the specialist session.
+# [escalation_presets.reviewer]
+# handles = ["@review"]
+# budget = 5000
 
 [notify]
 # Receiver for tole's signed outbound webhooks. OFF by default; see docs/notify.md.
@@ -81,3 +108,18 @@ fallback_poll_secs = 15
 # timeout_ms = 3000                    # TOLE_GATEWAY_LAYA_TIMEOUT_MS
 # inject_flag = 0.7                    # TOLE_GATEWAY_LAYA_INJECT_FLAG (noul >= flag)
 # inject_reject = 0.9                  # TOLE_GATEWAY_LAYA_INJECT_REJECT (noul >= reject)
+
+# Mention routing: `@handle` in chat routes to that persona's own durable
+# session (issue #41). An entry maps the handle to a profile; handles with
+# no entry use the handle itself as the profile name (identity mapping).
+[gateway.mentions]
+# market-research = "market-research"
+# pricing = "pricing-review"
+
+# A message mentioning two or more personas folds into ONE discussion run
+# (serve #1042). These options price the run; both optional, omitted values
+# leave the decision to serve's own defaults.
+[gateway.discussion]
+# budget_tokens = 5000
+# max_rounds = 3
+# criteria = ["a release verdict", "a risk list"]
