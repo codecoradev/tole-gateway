@@ -883,16 +883,42 @@ where
     async fn persona_list(&self, chat: ChatId) {
         let active = self.with(|i| i.active_persona.get(&chat).cloned());
         let used = self.with(|i| i.index.persona_rows(chat));
+        // The serve's user-config profiles (tole #1238): the full menu,
+        // including profiles this chat has never talked to. `None` on an
+        // older serve or a failed call — degrade to the local knowledge.
+        let profiles = self.tole.list_profiles().await;
         let mut lines: Vec<String> = Vec::new();
         let mut listed = std::collections::BTreeSet::new();
-        for (h, p) in &self.settings.mentions {
-            let mark = if active.as_deref() == Some(h.as_str()) {
+        for row in profiles.iter().flatten() {
+            let Some(name) = row.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            let persona = row
+                .get("persona")
+                .and_then(|p| p.as_str())
+                .unwrap_or_default();
+            let what = if persona.is_empty() {
+                format!("→ {name}")
+            } else {
+                format!("→ {name} — {persona}")
+            };
+            let mark = if active.as_deref() == Some(name) {
                 " (active)"
             } else {
                 ""
             };
-            lines.push(format!("• @{h} → {p}{mark}"));
-            listed.insert(h.clone());
+            lines.push(format!("• @{name} {what}{mark}"));
+            listed.insert(name.to_string());
+        }
+        for (h, p) in &self.settings.mentions {
+            if listed.insert(h.clone()) {
+                let mark = if active.as_deref() == Some(h.as_str()) {
+                    " (active)"
+                } else {
+                    ""
+                };
+                lines.push(format!("• @{h} → {p}{mark}"));
+            }
         }
         // What this chat actually talked to (issue #53 live feedback:
         // identity handles like @default were invisible to the list).
@@ -908,7 +934,7 @@ where
         }
         if lines.is_empty() {
             lines.push(
-                "No persona used yet. A handle that names a profile still works as a mention \
+                "No persona defined yet. A handle that names a profile still works as a mention \
                  or with /persona use."
                     .to_owned(),
             );
@@ -1009,10 +1035,22 @@ where
             // Make the error teach the command: name the handles this chat
             // knows (issue #53 live feedback — the owner's first try sent a
             // question with no personas at all).
-            let mut known: Vec<String> = self.settings.mentions.keys().cloned().collect();
+            let mut known: Vec<String> = self
+                .tole
+                .list_profiles()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|r| r.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .collect();
             for (h, _, _) in self.with(|i| i.index.persona_rows(chat)) {
                 if !known.contains(&h) {
                     known.push(h);
+                }
+            }
+            for h in self.settings.mentions.keys() {
+                if !known.contains(h) {
+                    known.push(h.clone());
                 }
             }
             known.sort();

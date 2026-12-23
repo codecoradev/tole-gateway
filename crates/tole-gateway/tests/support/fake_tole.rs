@@ -154,6 +154,9 @@ struct Inner {
     next_discussion: u64,
     /// The answer `GET /discussions/{id}` gives (a running discussion).
     discussion_answer: Value,
+    /// `GET /profiles` answer rows (tole #1238); `None` = the route 404s
+    /// (an older serve).
+    profiles: Option<Vec<Value>>,
 }
 
 impl Default for Inner {
@@ -178,6 +181,7 @@ impl Default for Inner {
                 "id": "dis-?", "state": "running", "outcome": null,
                 "rounds": [], "report": null, "tokensUsed": 0, "budgetTokens": 0
             }),
+            profiles: None,
         }
     }
 }
@@ -251,6 +255,11 @@ impl FakeTole {
                 .collect();
             s.sessions.insert(id.to_string(), entries);
         });
+    }
+
+    /// Set the `GET /profiles` rows (`None` = the route 404s).
+    pub fn set_profiles(&self, rows: Option<Vec<Value>>) {
+        self.with(|s| s.profiles = rows);
     }
 
     /// Answer a prompt to an unknown session like the real server: `500`.
@@ -562,6 +571,11 @@ fn route(s: &mut Inner, method: &str, seg: &[String], query: &str, body: &Value)
     let seg: Vec<&str> = seg.iter().map(String::as_str).collect();
     match (method, seg.as_slice()) {
         ("GET", ["health"]) => Routed::Now(200, json!({"status": "ok"})),
+        ("GET", ["profiles"]) => match &s.profiles {
+            Some(rows) => Routed::Now(200, json!({"profiles": rows})),
+            // An older serve: no route at all.
+            None => Routed::Now(404, json!({"error": "no such route"})),
+        },
         ("POST", ["sessions"]) => {
             let cwd = body
                 .get("cwd")
