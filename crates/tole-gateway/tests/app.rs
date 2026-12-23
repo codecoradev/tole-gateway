@@ -1895,7 +1895,41 @@ async fn two_mentions_fold_into_one_discussion_run() {
         starts[0].body,
         json!({"question": "ask which db",
                "participants": ["tester", "reviewer"],
+               "criteria": ["ask which db"],
                "budget_tokens": 5000, "max_rounds": 2})
+    );
+    assert_no_secrets(&r);
+}
+
+#[tokio::test]
+async fn config_criteria_override_reaches_the_discussion_body() {
+    let r = rig_with(&[OWNER], |s| {
+        s.discussion_criteria = Some(vec!["release verdict".into(), "risk list".into()]);
+    })
+    .await;
+    r.tole.set_discussion_answer(json!({
+        "id": "dis-1", "state": "closed",
+        "outcome": {"report": "go"}
+    }));
+
+    r.app
+        .handle(msg(OWNER, OWNER, "@tester ask @reviewer which db"))
+        .await;
+    wait_until("the closed report", || {
+        texts(&r.tg).iter().any(|t| t.contains("go"))
+    })
+    .await;
+
+    let starts = r.tole.requests_to("/discussions");
+    assert_eq!(
+        starts.iter().filter(|q| q.method == "POST").count(),
+        1,
+        "exactly ONE discussion run"
+    );
+    assert_eq!(
+        starts[0].body["criteria"],
+        json!(["release verdict", "risk list"]),
+        "the config override wins over the question-as-criterion default"
     );
     assert_no_secrets(&r);
 }

@@ -87,6 +87,9 @@ pub struct AppSettings {
     pub discussion_budget_tokens: Option<u64>,
     /// See [`AppSettings::discussion_budget_tokens`].
     pub discussion_max_rounds: Option<u32>,
+    /// Acceptance criteria of a folded discussion run (1-12 items). `None`:
+    /// the question itself becomes the single criterion.
+    pub discussion_criteria: Option<Vec<String>>,
 }
 
 impl Default for AppSettings {
@@ -106,6 +109,7 @@ impl Default for AppSettings {
             mentions: BTreeMap::new(),
             discussion_budget_tokens: None,
             discussion_max_rounds: None,
+            discussion_criteria: None,
         }
     }
 }
@@ -123,6 +127,7 @@ impl AppSettings {
             mentions: cfg.gateway.mentions.clone(),
             discussion_budget_tokens: cfg.gateway.discussion.budget_tokens,
             discussion_max_rounds: cfg.gateway.discussion.max_rounds,
+            discussion_criteria: cfg.gateway.discussion.criteria.clone(),
             ..Self::default()
         }
     }
@@ -911,6 +916,11 @@ where
             })
             .collect();
         let question = mentions::strip_handles(text);
+        let criteria = self
+            .settings
+            .discussion_criteria
+            .clone()
+            .unwrap_or_else(|| vec![question.clone()]);
         let handles_line = handles
             .iter()
             .map(|h| h.handle.as_str())
@@ -921,6 +931,7 @@ where
             .start_discussion(
                 &question,
                 &participants,
+                &criteria,
                 self.settings.discussion_budget_tokens.unwrap_or(0),
                 self.settings.discussion_max_rounds,
             )

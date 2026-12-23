@@ -112,6 +112,8 @@ rule.
 ### `gateway.discussion`
 
 Options of a multi-mention discussion run (issue #45): `budget_tokens` and
-`max_rounds`, both optional positive integers. When a message mentions two
-or more personas, the gateway starts ONE discussion with those participants
-and these limits; values left unset are decided by serve.
+`max_rounds`, both optional positive integers; `criteria`, optional, a list
+of 1-12 acceptance criteria the discussion gate checks — when unset, the
+gateway sends the question itself as the single criterion. When a message
+mentions two or more personas, the gateway starts ONE discussion with those
+participants and these limits; values left unset are decided by serve.

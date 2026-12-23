@@ -34,3 +34,4 @@ and this project uses `0.x` versions until the owner decides otherwise.
 - Allowlist and one-time console pairing, the chat-to-session index with the four-hour idle rollover, and bounded one-shot approval buttons.
 - Configuration file with environment overrides for secrets, validation that reports every problem at once, and `--config` / `--check` on the command line.
 - Repository bootstrap: Cargo workspace with the `tole-gateway` binary skeleton (`--version`, `--help`), CI and governance workflows, commit-msg hook, contributor docs and the design document with the G1 to G5 roadmap.
+- The fold sends acceptance criteria with `POST /discussions` — the serve needs 1-12 and refused a start without them (#48, found live). Default: the question itself as the single criterion; `[gateway.discussion] criteria` overrides (1-12, validated).
